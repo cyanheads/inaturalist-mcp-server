@@ -1,7 +1,11 @@
 /** @fileoverview Query filter and upstream-error contracts across area tools. */
 
 import { JsonRpcErrorCode } from '@cyanheads/mcp-ts-core/errors';
-import { createFetchMock, runToolContract } from '@cyanheads/mcp-ts-core/testing';
+import {
+  createFetchMock,
+  createMockContext,
+  runToolContract,
+} from '@cyanheads/mcp-ts-core/testing';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { inaturalistGetHistogram } from '@/mcp-server/tools/definitions/inaturalist-get-histogram.tool.js';
 import { inaturalistGetLeaderboard } from '@/mcp-server/tools/definitions/inaturalist-get-leaderboard.tool.js';
@@ -418,9 +422,29 @@ describe('search filters on the wire', () => {
     ],
     [inaturalistGetHistogram, /\/observations\/histogram\?/, { results: { month_of_year: {} } }],
   ] as const)(
-    'explains annotation membership sets on both surfaces for $name',
+    'explains annotation membership sets on both surfaces for $name, warming controlled_terms once',
     async (definition, match, body) => {
       const http = createFetchMock([
+        {
+          match: 'https://api.inaturalist.org/v1/controlled_terms',
+          respond: () =>
+            Response.json({
+              results: [
+                {
+                  id: 1,
+                  label: 'Life Stage',
+                  multivalued: false,
+                  values: [{ id: 2, label: 'Adult', blocking: false }],
+                },
+                {
+                  id: 9,
+                  label: 'Sex',
+                  multivalued: false,
+                  values: [{ id: 11, label: 'Male', blocking: false }],
+                },
+              ],
+            }),
+        },
         { match: /api\.inaturalist\.org/, respond: () => Response.json(body) },
       ]);
       http.install();
@@ -430,8 +454,9 @@ describe('search filters on the wire', () => {
           term_value_id: [2, 11],
         });
         expect(result.isError).toBeFalsy();
-        expect(http.calls).toHaveLength(1);
+        expect(http.calls).toHaveLength(2);
         expect(http.calls[0]!.request.url).toMatch(match);
+        expect(http.calls[1]!.request.url).toBe('https://api.inaturalist.org/v1/controlled_terms');
         const query = new URL(http.calls[0]!.request.url).searchParams;
         expect(query.get('term_id')).toBe('1,9');
         expect(query.get('term_value_id')).toBe('2,11');
@@ -439,6 +464,26 @@ describe('search filters on the wire', () => {
           'any one annotation',
         );
         expect(JSON.stringify(result.content)).toContain('any one annotation');
+
+        const sharedState = createMockContext().state;
+        const warmCtx = createMockContext({ errors: definition.errors });
+        Object.assign(warmCtx, { state: sharedState });
+        // Seed sharedState via a direct handler run, then confirm a repeat call makes 0 /controlled_terms requests.
+        await (definition.handler as (input: unknown, ctx: unknown) => Promise<unknown>)(
+          definition.input.parse({ term_id: [1, 9], term_value_id: [2, 11] }),
+          warmCtx,
+        );
+        const beforeRepeat = http.calls.length;
+        const repeatCtx = createMockContext({ errors: definition.errors });
+        Object.assign(repeatCtx, { state: sharedState });
+        await (definition.handler as (input: unknown, ctx: unknown) => Promise<unknown>)(
+          definition.input.parse({ term_id: [1, 9], term_value_id: [2, 11] }),
+          repeatCtx,
+        );
+        const controlledTermRepeatCalls = http.calls
+          .slice(beforeRepeat)
+          .filter((call) => new URL(call.request.url).pathname === '/v1/controlled_terms');
+        expect(controlledTermRepeatCalls).toHaveLength(0);
       } finally {
         http.restore();
       }
@@ -481,6 +526,20 @@ describe('search filters on the wire', () => {
       {
         match: /\/observations\?/,
         respond: () => Response.json({ total_results: 0, results: [] }),
+      },
+      {
+        match: 'https://api.inaturalist.org/v1/controlled_terms',
+        respond: () =>
+          Response.json({
+            results: [
+              {
+                id: 1,
+                label: 'Life Stage',
+                multivalued: false,
+                values: [{ id: 6, label: 'Larva', blocking: false }],
+              },
+            ],
+          }),
       },
     ]);
     http.install();

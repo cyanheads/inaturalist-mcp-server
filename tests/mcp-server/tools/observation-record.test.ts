@@ -6,8 +6,12 @@
  * @module tests/mcp-server/tools/observation-record.test
  */
 
+import { validateDefinitions } from '@cyanheads/mcp-ts-core/linter';
 import fc from 'fast-check';
 import { describe, expect, it } from 'vitest';
+import { inaturalistObservationResource } from '@/mcp-server/resources/definitions/inaturalist-observation.resource.js';
+import { inaturalistGetObservation } from '@/mcp-server/tools/definitions/inaturalist-get-observation.tool.js';
+import { inaturalistSearchObservations } from '@/mcp-server/tools/definitions/inaturalist-search-observations.tool.js';
 import {
   blockquote,
   inlineText,
@@ -121,8 +125,27 @@ describe('search schema fragment', () => {
         'photos',
         'annotations',
         'sounds',
+        'place_ids',
       ]),
     );
+  });
+
+  it('describes place_ids with exact candidate.id matching guidance for inaturalist_resolve_name', () => {
+    const described = ObservationSchema.shape.place_ids.description ?? '';
+    expect(described).toContain('place_ids');
+    expect(described).toContain('inaturalist_resolve_name');
+    expect(described).toContain('type: "place"');
+    expect(described).toContain('id');
+  });
+
+  it('passes MCP definition lint (format-parity and describe-on-fields) across observation tools and resource', () => {
+    const report = validateDefinitions({
+      tools: [inaturalistSearchObservations, inaturalistGetObservation],
+      resources: [inaturalistObservationResource],
+    });
+    expect(report.errors).toEqual([]);
+    expect(report.warnings).toEqual([]);
+    expect(report.passed).toBe(true);
   });
 });
 
@@ -215,6 +238,17 @@ describe('lossless literal relay', () => {
     expect(lines).toContain('**Outlinks:** none');
     const { outlinks: _omitted, ...withoutOutlinks } = projectedObservation();
     expect(renderObservation(withoutOutlinks).join('\n')).not.toContain('Outlinks');
+  });
+
+  it('renders Place IDs when present, none when empty, and omits the line when undefined', () => {
+    const base = renderObservation(projectedObservation());
+    expect(base.join('\n')).not.toContain('Place IDs');
+
+    const populated = renderObservation(projectedObservation({ place_ids: [1, 31, 356, 97394] }));
+    expect(populated).toContain('**Place IDs:** 1, 31, 356, 97394');
+
+    const empty = renderObservation(projectedObservation({ place_ids: [] }));
+    expect(empty).toContain('**Place IDs:** none');
   });
 
   it('keeps an outlink with a missing source or url visible as literal text', () => {
@@ -643,11 +677,16 @@ describe('renderObservation', () => {
     );
   });
 
-  it('describes identifications_count as the agree-plus-disagree tally, pointing to identifications_total for the thread size', () => {
+  it('describes identifications_count as agreements + disagreements, noting observer dissent in disagreements and identifications_total for thread size', () => {
     const described = ObservationSchema.shape.identifications_count.description ?? '';
     expect(described).toContain('community taxon');
     expect(described).toContain('agreements + disagreements');
+    expect(described).toContain('agreements');
+    expect(described).toContain('disagreements');
+    expect(described).toContain('neutral');
+    expect(described).toContain('withdrawn');
     expect(described).toContain('identifications_total');
+    expect(described).not.toContain('Excludes the observer');
     expect(described).not.toContain('thread holds');
   });
 

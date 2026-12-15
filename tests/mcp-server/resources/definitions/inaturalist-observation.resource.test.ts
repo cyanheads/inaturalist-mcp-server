@@ -254,6 +254,26 @@ describe('thread cap and detail fields on a real read', () => {
     expect(await read(withoutKey)).not.toHaveProperty('outlinks');
   });
 
+  it('omits place_ids on resource reads even when upstream publishes them', async () => {
+    const rawWithPlaceIds = {
+      ...rawObservation({
+        id: 137093687,
+        uuid: 'd19816ee-a4da-446a-8979-ba8a38a25e70',
+        uri: 'https://www.inaturalist.org/observations/137093687',
+        observed_on: '2022-09-30',
+        time_observed_at: '2022-09-30T18:45:00-04:00',
+        place_guess: 'Southwest Columbus, Columbus, OH, USA',
+        location: '39.9307710943,-83.0054656336',
+        public_positional_accuracy: 279,
+        obscured: false,
+      }),
+      place_ids: [1, 31, 356, 9853, 97394],
+    } as RawObservation;
+    const result = await read(rawWithPlaceIds);
+    expect(result).not.toHaveProperty('place_ids');
+    expect(inaturalistObservationResource.output?.parse(result)).toEqual(result);
+  });
+
   it('keeps the first 40 identifications and fields by ascending id, whatever upstream order', async () => {
     const order = Array.from({ length: 50 }, (_, i) => 1 + ((i * 37) % 50));
     const result = await read(

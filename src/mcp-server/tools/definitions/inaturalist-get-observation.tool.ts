@@ -87,10 +87,12 @@ export const inaturalistGetObservation = tool('inaturalist_get_observation', {
         `Observation ids to fetch, 1 to ${clampLimits ? LIMIT_CAPS.submittedObservationIds : LIMIT_CAPS.observationBatch} submitted ids. The first ${LIMIT_CAPS.observationBatch} distinct ids are attempted; any remaining distinct ids are deferred to another call. Find current ids for an area with inaturalist_search_observations.`,
       ),
     include: z
-      .array(z.enum(['identifications', 'comments', 'photos', 'annotations', 'sounds']))
+      .array(
+        z.enum(['identifications', 'comments', 'photos', 'annotations', 'sounds', 'place_ids']),
+      )
       .default(['identifications'])
       .describe(
-        `Embedded arrays to expand per record. identifications is the default and is what carries the thread; the others cost context, so check photo_count and sound_count first. identifications and comments — like the observation_fields every record carries — are sorted by ascending id and share the array_limit budget (default ${THREAD_ENTRY_BUDGET}) across the batch: each record keeps min(array_limit, max(4, floor(array_limit ÷ records returned))) entries per array from array_offset, and reports identifications_total, comments_total, and observation_fields_total beside what it kept.`,
+        `Embedded arrays to expand per record, including public containing place_ids. identifications is the default and is what carries the thread; media and place expansions cost context, so check photo_count and sound_count first. identifications and comments — like the observation_fields every record carries — are sorted by ascending id and share the array_limit budget (default ${THREAD_ENTRY_BUDGET}) across the batch: each record keeps min(array_limit, max(4, floor(array_limit ÷ records returned))) entries per array from array_offset, and reports identifications_total, comments_total, and observation_fields_total beside what it kept.`,
       ),
     array_offset: z
       .number()
@@ -98,7 +100,7 @@ export const inaturalistGetObservation = tool('inaturalist_get_observation', {
       .min(0)
       .default(0)
       .describe(
-        'Absolute index into every capped array (identifications, comments, observation_fields), each sorted by ascending id: 0 starts at the earliest entry. Pass the previous reply’s next_array_offset to continue; new entries append, so offsets stay valid as a thread grows. For the newest identifications, include only identifications and set this to identifications_total minus array_limit. Past the end returns empty arrays with their totals.',
+        'Absolute index into every capped array (identifications, comments, observation_fields), each sorted by ascending id: 0 starts at the earliest entry. Pass the previous reply’s next_array_offset to continue; new entries append, so offsets stay valid as a thread grows. For the newest entries of one array on a single-ID call, set max(0, <array>_total - array_limit) using the applied array_limit (from identifications_total, comments_total, or observation_fields_total — fetch one array tail per call because all three share array_offset). For multi-ID batches, follow next_array_offset or fetch per-ID tails separately, since one offset cannot align differing thread lengths. Past the end returns empty arrays with their totals.',
       ),
     array_limit: limitSchema(
       LIMIT_CAPS.arrayLimit,

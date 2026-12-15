@@ -16,6 +16,7 @@ import {
 import {
   type AreaInput,
   annotationFilterNotice,
+  annotationMembershipNotice,
   areaInputShape,
   blankAsUnset,
   captiveCohortNotice,
@@ -24,6 +25,7 @@ import {
   emptyFilterNotice,
   emptyPageNotice,
   exceedsWindow,
+  HAS_ALPHANUMERIC,
   monthInputShape,
   type OptionalNarrowingFilters,
   observationFilterInputShape,
@@ -125,7 +127,7 @@ export const inaturalistSearchObservations = tool('inaturalist_search_observatio
       .max(UPSTREAM_INT_MAX)
       .optional()
       .describe(
-        'Measured positional accuracy strictly below this positive threshold in metres, up to 2147483647; fractional metres are accepted. Records without measured accuracy are excluded.',
+        'Measured positional accuracy strictly below this positive threshold in metres, up to 2147483647; fractional metres are accepted, and records without measured accuracy are excluded. iNaturalist filters upstream measured positional_accuracy (< acc_below), whereas returned coordinate.accuracy_m reports public coordinate uncertainty (public_positional_accuracy, kilometre-scale when obscured and omitted when private); add obscuration: ["none"] when open coordinates within the threshold are required.',
       ),
     obscuration: z
       .array(z.enum(['obscured', 'private', 'none']))
@@ -201,10 +203,10 @@ export const inaturalistSearchObservations = tool('inaturalist_search_observatio
       'Records returned per page. Use a smaller page when expanding photos, sounds or annotations.',
     ),
     include: z
-      .array(z.enum(['photos', 'annotations', 'sounds']))
+      .array(z.enum(['photos', 'annotations', 'sounds', 'place_ids']))
       .optional()
       .describe(
-        'Embedded arrays to expand per record. Check photo_count and sound_count first — expanding costs context.',
+        'Embedded arrays to expand per record, including public containing place_ids. Check photo_count and sound_count before expanding media — expanding costs context.',
       ),
   }),
 
@@ -233,7 +235,7 @@ export const inaturalistSearchObservations = tool('inaturalist_search_observatio
       .string()
       .optional()
       .describe(
-        'Guidance for applied limits, ignored filters, taxon status, empty pages and pagination.',
+        'Guidance for applied limits, ignored filters, taxon status, coordinate accuracy, empty pages and pagination.',
       ),
   },
 
@@ -447,7 +449,8 @@ export const inaturalistSearchObservations = tool('inaturalist_search_observatio
     });
 
     const include = new Set<ObservationExpansion>(input.include ?? []);
-    const { total, observations } = await getINaturalistService().searchObservations(
+    const service = getINaturalistService();
+    const { total, observations, controlledTerms } = await service.searchObservations(
       params,
       include,
       ctx,
@@ -458,13 +461,19 @@ export const inaturalistSearchObservations = tool('inaturalist_search_observatio
       ctx,
       'inaturalist_search_observations',
     );
+    const taxonNotice = await taxonStatusNotice(input.taxon_id, ctx);
+    const terms = input.term_id?.length
+      ? (controlledTerms ?? (await service.getControlledTermsSupplemental(ctx)))
+      : undefined;
+    const membershipNotice = annotationMembershipNotice(input, terms);
     const notices = [
       limit.notice,
       radiusNotice,
       ignoredFilters,
       annotationFilterNotice(input),
+      membershipNotice,
       captiveCohortNotice(input),
-      await taxonStatusNotice(input.taxon_id, ctx),
+      taxonNotice,
     ].filter((notice): notice is string => notice !== undefined);
 
     /** A cursor starts page 1 of a new id_below query. An exactly full final page ends either walk. */
@@ -495,11 +504,16 @@ export const inaturalistSearchObservations = tool('inaturalist_search_observatio
       } else if (total > 0) {
         emptyNotice = emptyPageNotice({ page, perPage, total, noun: 'records' });
       } else {
-        emptyNotice = zeroHitNotice(input);
+        emptyNotice = zeroHitNotice(input, {
+          suppressAnnotationCheck: membershipNotice !== undefined,
+        });
       }
       ctx.enrich.notice([...notices, emptyNotice].join(' '));
       return { total_results: total, observations, has_more: false };
     }
+
+    const accuracyNotice = accuracyMismatchNotice(input.acc_below, observations);
+    if (accuracyNotice) notices.push(accuracyNotice);
 
     // `id_below` continues only an id-descending walk: under any other ordering
     // it repeats or skips records, and under `id asc` it walks back over page 1.
@@ -528,6 +542,25 @@ export const inaturalistSearchObservations = tool('inaturalist_search_observatio
 
   format: formatSearchPage,
 });
+
+function accuracyMismatchNotice(
+  accBelow: number | undefined,
+  observations: readonly {
+    obscured: boolean;
+    coordinate: { accuracy_m: number | null } | null;
+  }[],
+): string | undefined {
+  if (accBelow === undefined || observations.length === 0) return;
+  const hasMismatch = observations.some(
+    (obs) =>
+      obs.obscured ||
+      obs.coordinate === null ||
+      obs.coordinate.accuracy_m === null ||
+      obs.coordinate.accuracy_m >= accBelow,
+  );
+  if (!hasMismatch) return;
+  return `acc_below (${accBelow} m) filtered upstream measured positional_accuracy, while one or more returned records have obscured or withheld public coordinates or public coordinate.accuracy_m at or above ${accBelow} m. Add obscuration: ["none"] when open coordinates strictly below ${accBelow} m are required.`;
+}
 
 function formatSearchPage(result: SearchPage) {
   const lines: string[] = [
@@ -564,7 +597,14 @@ function zeroHitNotice(
       unobserved_by_user_id?: number | string | undefined;
       project_id?: number | undefined;
     },
+  options?: { suppressAnnotationCheck?: boolean },
 ): string {
+  if (input.q !== undefined && !HAS_ALPHANUMERIC.test(input.q)) {
+    return input.search_on !== undefined
+      ? 'q contains no letters or numbers to match. Pass query text containing letters or digits in q, or omit both q and search_on.'
+      : 'q contains no letters or numbers to match. Pass query text containing letters or digits in q, or omit q.';
+  }
+
   const fragments: string[] = [];
   const optionalGuidance = optionalFilterGuidance(input);
   if (optionalGuidance.length > 0)
@@ -596,7 +636,7 @@ function zeroHitNotice(
       'No sightings in that project match the other filters. Confirm project_id with inaturalist_resolve_name type project, or drop it.',
     );
   }
-  if (input.term_id?.length) {
+  if (input.term_id?.length && !options?.suppressAnnotationCheck) {
     fragments.push(
       input.taxon_id === undefined
         ? 'No sightings carry that annotation. Check the valid attribute and value pairs with inaturalist_list_reference topic controlled_terms.'

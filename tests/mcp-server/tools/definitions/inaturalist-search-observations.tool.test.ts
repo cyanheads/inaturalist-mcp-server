@@ -23,6 +23,7 @@ import { inaturalistSearchObservations } from '@/mcp-server/tools/definitions/in
 import {
   getINaturalistService,
   INaturalistService,
+  isNumericTaxonQuery,
 } from '@/services/inaturalist/inaturalist-service.js';
 import type { QualityGrade } from '@/services/inaturalist/vocabularies.js';
 import { failingUpstream } from '../../../helpers/failing-upstream.js';
@@ -2131,6 +2132,1212 @@ describe('outlinks on search records', () => {
       );
       expect(text.split('**Outlinks:** none')).toHaveLength(2);
       expect(text.split('**Outlinks:**')).toHaveLength(3);
+    } finally {
+      http.restore();
+    }
+  });
+});
+
+describe('acc_below clean and zero-hit characterization', () => {
+  it('stays silent on clean open records strictly below acc_below and preserves zero-hit relaxation', async () => {
+    const http = createFetchMock([
+      {
+        match: (req) => {
+          const url = new URL(req.url);
+          return (
+            url.origin === 'https://api.inaturalist.org' &&
+            url.pathname === '/v1/observations' &&
+            url.searchParams.get('place_id') === '97394'
+          );
+        },
+        respond: () =>
+          Response.json({
+            total_results: 2,
+            results: [
+              {
+                ...rawObservation({
+                  id: 401617560,
+                  location: '47.6062,-122.3321',
+                  public_positional_accuracy: 15,
+                  obscured: false,
+                }),
+                place_ids: [1, 31, 356, 97394],
+              },
+              rawObservation({
+                id: 401617561,
+                location: '47.61,-122.34',
+                public_positional_accuracy: 61,
+                obscured: false,
+              }),
+            ],
+          }),
+      },
+      {
+        match: (req) => {
+          const url = new URL(req.url);
+          return (
+            url.origin === 'https://api.inaturalist.org' &&
+            url.pathname === '/v1/observations' &&
+            url.searchParams.get('place_id') === '72645'
+          );
+        },
+        respond: () => Response.json({ total_results: 0, results: [] }),
+      },
+      {
+        match: /api\.inaturalist\.org\/v1\/taxa\//,
+        respond: () => Response.json({ results: [{ id: 27238, is_active: true }] }),
+      },
+    ]);
+    vi.mocked(getINaturalistService).mockReturnValue(
+      new INaturalistService({
+        userAgent: 'inaturalist-mcp-server/test (+https://example.test)',
+        minRequestIntervalMs: 0,
+        maxConcurrentRequests: 4,
+        dailyRequestBudget: 1000,
+      }),
+    );
+    http.install();
+    try {
+      const clean = await runToolContract(inaturalistSearchObservations, {
+        place_id: 97394,
+        acc_below: 100,
+        obscuration: ['none'],
+      });
+      expect(clean.isError).toBeFalsy();
+      expect(http.calls).toHaveLength(1);
+      const cleanStructured = clean.structuredContent as {
+        observations: Record<string, unknown>[];
+        notice?: string;
+      };
+      expect(cleanStructured.notice).toBeUndefined();
+      expect(cleanStructured.observations[0]).not.toHaveProperty('place_ids');
+      const cleanText = clean.content.map((b) => ('text' in b ? b.text : '')).join('\n');
+      expect(cleanText).not.toContain('**Place IDs:**');
+
+      const zeroHit = await runToolContract(inaturalistSearchObservations, {
+        place_id: 72645,
+        taxon_id: 27238,
+        acc_below: 100,
+        obscuration: ['none'],
+      });
+      expect(zeroHit.isError).toBeFalsy();
+      const zeroNotice = (zeroHit.structuredContent as { notice?: string }).notice ?? '';
+      expect(zeroNotice).toContain(
+        'Relax supplied filters one at a time: drop acc_below, drop obscuration.',
+      );
+    } finally {
+      http.restore();
+    }
+  });
+});
+
+describe('issue #86 — acc_below measured vs public coordinate uncertainty', () => {
+  it('documents measured positional_accuracy vs public coordinate.accuracy_m and obscuration: ["none"] in acc_below.describe()', () => {
+    const described = inaturalistSearchObservations.input.shape.acc_below.description ?? '';
+    expect(described).toContain('positional_accuracy');
+    expect(described).toContain('coordinate.accuracy_m');
+    expect(described).toContain('obscuration: ["none"]');
+  });
+
+  it('emits an accuracy-mismatch notice on both surfaces for obscured rows without altering coordinates, rows, or request count', async () => {
+    const raw407980251 = rawObservation({
+      id: 407980251,
+      uuid: '5bc73076-1a77-4aeb-87b8-665915a0976b',
+      uri: 'https://www.inaturalist.org/observations/407980251',
+      observed_on: '2026-10-11',
+      time_observed_at: '2026-10-11T19:45:52-04:00',
+      place_guess: 'Tennessee, US',
+      location: '35.7830523717,-83.5813089058',
+      public_positional_accuracy: 28_649,
+      obscured: true,
+      geoprivacy: 'obscured',
+      taxon_geoprivacy: 'obscured',
+    });
+    const http = createFetchMock([
+      {
+        match: (req) => {
+          const url = new URL(req.url);
+          return (
+            url.origin === 'https://api.inaturalist.org' && url.pathname === '/v1/observations'
+          );
+        },
+        respond: () => Response.json({ total_results: 431, results: [raw407980251] }),
+      },
+      {
+        match: (req) => {
+          const url = new URL(req.url);
+          return url.origin === 'https://api.inaturalist.org' && url.pathname === '/v1/taxa/27238';
+        },
+        respond: () => Response.json({ results: [{ id: 27238, is_active: true }] }),
+      },
+    ]);
+    vi.mocked(getINaturalistService).mockReturnValue(
+      new INaturalistService({
+        userAgent: 'inaturalist-mcp-server/test (+https://example.test)',
+        minRequestIntervalMs: 0,
+        maxConcurrentRequests: 4,
+        dailyRequestBudget: 1000,
+      }),
+    );
+    http.install();
+    try {
+      const result = await runToolContract(inaturalistSearchObservations, {
+        place_id: 72645,
+        acc_below: 100,
+        per_page: 1,
+      });
+      expect(result.isError).toBeFalsy();
+      expect(http.calls).toHaveLength(1);
+
+      const structured = result.structuredContent as {
+        total_results: number;
+        has_more: boolean;
+        observations: { id: number; obscured: boolean; coordinate: unknown }[];
+        notice?: string;
+      };
+      expect(structured.total_results).toBe(431);
+      expect(structured.has_more).toBe(true);
+      expect(structured.observations).toHaveLength(1);
+      expect(structured.observations[0]).toMatchObject({
+        id: 407980251,
+        obscured: true,
+        coordinate: {
+          lat: 35.7830523717,
+          lng: -83.5813089058,
+          accuracy_m: 28_649,
+        },
+      });
+      expect(structured.notice).toContain('positional_accuracy');
+      expect(structured.notice).toContain('coordinate.accuracy_m');
+      expect(structured.notice).toContain('100 m');
+      expect(structured.notice).toContain('obscuration: ["none"]');
+      expect(structured.notice).toContain('More records match. Raise page to 2 to continue.');
+
+      const text = result.content.map((b) => ('text' in b ? b.text : '')).join('\n');
+      expect(text).toContain('obscuration: ["none"]');
+      expect(text).toContain('±28649 m');
+    } finally {
+      http.restore();
+    }
+  });
+
+  it.each([
+    {
+      label: 'obscured row even when public accuracy is below threshold',
+      raw: rawObservation({
+        id: 10,
+        obscured: true,
+        location: '35.78,-83.58',
+        public_positional_accuracy: 10,
+      }),
+      shouldTrigger: true,
+    },
+    {
+      label: 'private row with coordinate: null (420343475)',
+      raw: rawObservation({
+        id: 420343475,
+        obscured: true,
+        geoprivacy: 'private',
+        location: null,
+        public_positional_accuracy: 28_874,
+      }),
+      shouldTrigger: true,
+    },
+    {
+      label: 'non-obscured row with coordinate: null',
+      raw: rawObservation({
+        id: 11,
+        obscured: false,
+        location: null,
+        public_positional_accuracy: null,
+      }),
+      shouldTrigger: true,
+    },
+    {
+      label: 'open row with coordinate.accuracy_m: null',
+      raw: rawObservation({
+        id: 12,
+        obscured: false,
+        location: '39.93,-83.00',
+        public_positional_accuracy: null,
+      }),
+      shouldTrigger: true,
+    },
+    {
+      label: 'exact boundary coordinate.accuracy_m === acc_below (strict <)',
+      raw: rawObservation({
+        id: 13,
+        obscured: false,
+        location: '39.93,-83.00',
+        public_positional_accuracy: 100,
+      }),
+      shouldTrigger: true,
+    },
+    {
+      label: 'open row with coordinate.accuracy_m > acc_below',
+      raw: rawObservation({
+        id: 137093687,
+        obscured: false,
+        location: '39.9307710943,-83.0054656336',
+        public_positional_accuracy: 279,
+      }),
+      shouldTrigger: true,
+    },
+    {
+      label: 'clean open row strictly below acc_below (99.9 < 100)',
+      raw: rawObservation({
+        id: 14,
+        obscured: false,
+        location: '39.93,-83.00',
+        public_positional_accuracy: 99.9,
+      }),
+      shouldTrigger: false,
+    },
+  ])('evaluates accuracy mismatch boundary: $label', async ({ raw, shouldTrigger }) => {
+    const http = createFetchMock([
+      {
+        match: (req) => {
+          const url = new URL(req.url);
+          return (
+            url.origin === 'https://api.inaturalist.org' && url.pathname === '/v1/observations'
+          );
+        },
+        respond: () => Response.json({ total_results: 1, results: [raw] }),
+      },
+    ]);
+    vi.mocked(getINaturalistService).mockReturnValue(
+      new INaturalistService({
+        userAgent: 'inaturalist-mcp-server/test (+https://example.test)',
+        minRequestIntervalMs: 0,
+        maxConcurrentRequests: 4,
+        dailyRequestBudget: 1000,
+      }),
+    );
+    http.install();
+    try {
+      const result = await runToolContract(inaturalistSearchObservations, { acc_below: 100 });
+      expect(result.isError).toBeFalsy();
+      expect(http.calls).toHaveLength(1);
+      const notice = (result.structuredContent as { notice?: string }).notice;
+      const text = result.content.map((b) => ('text' in b ? b.text : '')).join('\n');
+      if (shouldTrigger) {
+        expect(notice).toContain('obscuration: ["none"]');
+        expect(text).toContain('obscuration: ["none"]');
+      } else {
+        expect(notice).toBeUndefined();
+        expect(text).not.toContain('obscuration: ["none"]');
+      }
+    } finally {
+      http.restore();
+    }
+  });
+
+  it('emits no accuracy-mismatch notice when acc_below is omitted or when a page returns 0 observations', async () => {
+    fake.searchObservations.mockResolvedValueOnce({
+      total: 1,
+      observations: [
+        projectedObservation({
+          id: 407980251,
+          obscured: true,
+          coordinate: { lat: 35.78, lng: -83.58, accuracy_m: 28_649 },
+        }),
+      ],
+    });
+    const withoutAccBelow = await runToolContract(inaturalistSearchObservations, {});
+    expect((withoutAccBelow.structuredContent as { notice?: string }).notice).toBeUndefined();
+
+    fake.searchObservations.mockResolvedValueOnce({ total: 12, observations: [] });
+    const pastEnd = await runToolContract(inaturalistSearchObservations, {
+      acc_below: 100,
+      page: 5,
+      per_page: 10,
+    });
+    const pastEndNotice = (pastEnd.structuredContent as { notice?: string }).notice ?? '';
+    expect(pastEndNotice).toContain('Page 5 is past the end');
+    expect(pastEndNotice).not.toContain('positional_accuracy');
+
+    fake.searchObservations.mockResolvedValueOnce({ total: 0, observations: [] });
+    const exhaustedCursor = await runToolContract(inaturalistSearchObservations, {
+      acc_below: 100,
+      cursor: '10',
+    });
+    const cursorNotice = (exhaustedCursor.structuredContent as { notice?: string }).notice ?? '';
+    expect(cursorNotice).toContain('id-descending walk is complete');
+    expect(cursorNotice).not.toContain('positional_accuracy');
+  });
+
+  it('composes limit clamp, captive cohort, accuracy mismatch, and pagination notices cleanly', async () => {
+    const rows = Array.from({ length: 200 }, (_, i) =>
+      projectedObservation({
+        id: 1000 - i,
+        captive: true,
+        obscured: i === 199,
+        coordinate: { lat: 35.78, lng: -83.58, accuracy_m: i === 199 ? 28_649 : 12 },
+      }),
+    );
+    fake.searchObservations.mockResolvedValueOnce({ total: 250, observations: rows });
+    const result = await runToolContract(inaturalistSearchObservations, {
+      per_page: 201,
+      captive: true,
+      acc_below: 100,
+      order_by: 'id',
+      order: 'desc',
+    });
+    expect(result.isError).toBeFalsy();
+    const notice = (result.structuredContent as { notice?: string }).notice ?? '';
+    const fragments = [
+      'per_page 201 was clamped to 200.',
+      CAPTIVE_COHORT,
+      'obscuration: ["none"]',
+      'Pass cursor "801" to continue',
+    ];
+    const indices = fragments.map((f) => notice.indexOf(f));
+    expect(indices.every((idx) => idx >= 0)).toBe(true);
+    expect(indices).toEqual([...indices].sort((a, b) => a - b));
+    const text = result.content.map((b) => ('text' in b ? b.text : '')).join('\n');
+    for (const fragment of fragments) {
+      expect(text).toContain(fragment);
+    }
+  });
+});
+
+describe('issue #88 — opt-in include: ["place_ids"] on search', () => {
+  const openIds = [
+    1, 31, 356, 9853, 51894, 59613, 59651, 59956, 61551, 64422, 64423, 66741, 81418, 81457, 82256,
+    82257, 97394, 116535, 118423, 148218, 229335,
+  ];
+  const obscuredIds = [
+    1, 45, 2422, 9853, 50853, 51894, 52250, 57106, 59613, 61551, 63887, 64423, 66741, 72645, 81418,
+    82256, 82257, 90754, 95097, 97394, 111970, 117815, 121080, 121699, 124637, 127684, 128746,
+    135019, 137097, 143515,
+  ];
+
+  it('relays public place_ids across open, obscured, and private records over cursor hops with 0 extra requests', async () => {
+    const page1Records = [
+      rawObservation({
+        id: 420343475,
+        place_guess: null,
+        location: null,
+        public_positional_accuracy: 28_874,
+        obscured: true,
+        geoprivacy: 'private',
+        place_ids: [],
+      }),
+      rawObservation({
+        id: 407980251,
+        location: '35.7830523717,-83.5813089058',
+        public_positional_accuracy: 28_649,
+        obscured: true,
+        geoprivacy: 'obscured',
+        taxon_geoprivacy: 'obscured',
+        place_ids: obscuredIds,
+      }),
+    ];
+    const page2Records = [
+      rawObservation({
+        id: 137093687,
+        observed_on: '2022-09-30',
+        location: '39.9307710943,-83.0054656336',
+        public_positional_accuracy: 279,
+        obscured: false,
+        place_ids: openIds,
+      }),
+    ];
+    const http = createFetchMock([
+      {
+        match: (req) => {
+          const url = new URL(req.url);
+          return (
+            url.origin === 'https://api.inaturalist.org' && url.pathname === '/v1/observations'
+          );
+        },
+        respond: (req) => {
+          const below = new URL(req.url).searchParams.get('id_below');
+          return below === '407980251'
+            ? Response.json({ total_results: 1, results: page2Records })
+            : Response.json({ total_results: 3, results: page1Records });
+        },
+      },
+    ]);
+    vi.mocked(getINaturalistService).mockReturnValue(
+      new INaturalistService({
+        userAgent: 'inaturalist-mcp-server/test (+https://example.test)',
+        minRequestIntervalMs: 0,
+        maxConcurrentRequests: 4,
+        dailyRequestBudget: 1000,
+      }),
+    );
+    http.install();
+    try {
+      const hop1 = await runToolContract(inaturalistSearchObservations, {
+        order_by: 'id',
+        order: 'desc',
+        per_page: 2,
+        include: ['place_ids'],
+      });
+      expect(hop1.isError).toBeFalsy();
+      expect(http.calls).toHaveLength(1);
+      const hop1Structured = hop1.structuredContent as {
+        next_cursor?: string;
+        observations: { id: number; place_ids?: number[] }[];
+      };
+      expect(hop1Structured.observations[0]?.place_ids).toEqual([]);
+      expect(hop1Structured.observations[1]?.place_ids).toEqual(obscuredIds);
+      expect(hop1Structured.next_cursor).toBe('407980251');
+      const hop1Text = hop1.content.map((b) => ('text' in b ? b.text : '')).join('\n');
+      expect(hop1Text).toContain('**Place IDs:** none');
+      expect(hop1Text).toContain(`**Place IDs:** ${obscuredIds.join(', ')}`);
+
+      const hop2 = await runToolContract(inaturalistSearchObservations, {
+        cursor: hop1Structured.next_cursor,
+        per_page: 2,
+        include: ['place_ids'],
+      });
+      expect(hop2.isError).toBeFalsy();
+      expect(http.calls).toHaveLength(2);
+      const hop2Structured = hop2.structuredContent as {
+        observations: { id: number; place_ids?: number[] }[];
+      };
+      expect(hop2Structured.observations[0]?.place_ids).toEqual(openIds);
+      expect(hop2Structured.observations[0]?.place_ids).toContain(356);
+      const hop2Text = hop2.content.map((b) => ('text' in b ? b.text : '')).join('\n');
+      expect(hop2Text).toContain(`**Place IDs:** ${openIds.join(', ')}`);
+
+      const invalid = await runToolContract(searchContract, { include: ['private_place_ids'] });
+      expect(invalid.isError).toBe(true);
+      expect(http.calls).toHaveLength(2);
+    } finally {
+      http.restore();
+    }
+  });
+});
+
+describe('working 0.4.0 emoji and blank-unset query characterization', () => {
+  it('preserves emoji query "🦋" hits and blank q: "" unset behavior through the real service', async () => {
+    const butterflyObs = rawObservation({
+      id: 418111126,
+      observed_on: '2026-12-01',
+      place_guess: 'Col el Aguacate, 73310 Zacatlán, Pue., México',
+      location: '19.943032,-97.9638544',
+      public_positional_accuracy: null,
+      license_code: null,
+      user: { login: 'maxo2' },
+    });
+    const http = createFetchMock([
+      {
+        match: (req) => {
+          const url = new URL(req.url);
+          return (
+            url.origin === 'https://api.inaturalist.org' &&
+            url.pathname === '/v1/observations' &&
+            url.searchParams.get('q') === '🦋'
+          );
+        },
+        respond: () =>
+          Response.json({ total_results: 1445, page: 1, per_page: 1, results: [butterflyObs] }),
+      },
+      {
+        match: (req) => {
+          const url = new URL(req.url);
+          return (
+            url.origin === 'https://api.inaturalist.org' &&
+            url.pathname === '/v1/observations' &&
+            !url.searchParams.has('q') &&
+            url.searchParams.get('place_id') === '31'
+          );
+        },
+        respond: () =>
+          Response.json({
+            total_results: 1,
+            page: 1,
+            per_page: 10,
+            results: [rawObservation({ id: 101 })],
+          }),
+      },
+    ]);
+    vi.mocked(getINaturalistService).mockReturnValue(
+      new INaturalistService({
+        userAgent: 'inaturalist-mcp-server/test (+https://example.test)',
+        minRequestIntervalMs: 0,
+        maxConcurrentRequests: 4,
+        dailyRequestBudget: 1000,
+      }),
+    );
+    http.install();
+    try {
+      const emojiResult = await runToolContract(inaturalistSearchObservations, {
+        q: '🦋',
+        per_page: 1,
+      });
+      expect(emojiResult.isError).toBeFalsy();
+      expect(emojiResult.structuredContent).toMatchObject({
+        total_results: 1445,
+        shown: 1,
+        has_more: true,
+        truncated: true,
+        observations: [{ id: 418111126 }],
+      });
+      const emojiText = emojiResult.content.map((b) => ('text' in b ? b.text : '')).join('\n');
+      expect(emojiText).toContain('418111126');
+      expect(emojiText).not.toContain('no letters or numbers');
+
+      const blankResult = await runToolContract(inaturalistSearchObservations, {
+        q: '',
+        place_id: 31,
+      });
+      expect(blankResult.isError).toBeFalsy();
+      expect(blankResult.structuredContent).toMatchObject({
+        total_results: 1,
+        shown: 1,
+        observations: [{ id: 101 }],
+      });
+
+      expect(http.calls).toHaveLength(2);
+    } finally {
+      http.restore();
+    }
+  });
+});
+
+describe('issue #89 — non-alphanumeric and whitespace zero-hit guidance on observation search', () => {
+  it('replaces biological filter remedies on non-alphanumeric zero-hit queries and names search_on when set so follow-up calls avoid search_on_without_query', async () => {
+    const http = createFetchMock([
+      {
+        match: (req) => {
+          const url = new URL(req.url);
+          return (
+            url.origin === 'https://api.inaturalist.org' &&
+            url.pathname === '/v1/observations' &&
+            url.searchParams.has('q')
+          );
+        },
+        respond: () => Response.json({ total_results: 0, page: 1, per_page: 1, results: [] }),
+      },
+      {
+        match: (req) => {
+          const url = new URL(req.url);
+          return (
+            url.origin === 'https://api.inaturalist.org' &&
+            url.pathname === '/v1/observations' &&
+            !url.searchParams.has('q')
+          );
+        },
+        respond: () =>
+          Response.json({
+            total_results: 1,
+            page: 1,
+            per_page: 1,
+            results: [rawObservation({ id: 4866201 })],
+          }),
+      },
+      {
+        match: (req) => {
+          const url = new URL(req.url);
+          return url.origin === 'https://api.inaturalist.org' && url.pathname === '/v1/taxa/48662';
+        },
+        respond: () => Response.json({ results: [{ id: 48662, is_active: true }] }),
+      },
+    ]);
+    vi.mocked(getINaturalistService).mockReturnValue(
+      new INaturalistService({
+        userAgent: 'inaturalist-mcp-server/test (+https://example.test)',
+        minRequestIntervalMs: 0,
+        maxConcurrentRequests: 4,
+        dailyRequestBudget: 1000,
+      }),
+    );
+    http.install();
+    try {
+      const withSearchOn = await runToolContract(inaturalistSearchObservations, {
+        q: '...',
+        search_on: 'names',
+        taxon_id: 48662,
+        place_id: 31,
+        per_page: 1,
+      });
+      expect(withSearchOn.isError).toBeFalsy();
+      // 1 primary observations fetch + 1 uncached taxon lifecycle check.
+      expect(http.calls).toHaveLength(2);
+      const searchOnNotice = (withSearchOn.structuredContent as { notice?: string }).notice ?? '';
+      expect(searchOnNotice).toContain('no letters or numbers');
+      expect(searchOnNotice).toContain('search_on');
+      expect(searchOnNotice).not.toContain('No sightings of that taxon');
+      expect(searchOnNotice).not.toContain('No sightings in that place');
+      expect(searchOnNotice).not.toContain('Only research-grade');
+      expect(searchOnNotice).not.toMatch(/omit q(?! and search_on)/);
+      const searchOnText = withSearchOn.content.map((b) => ('text' in b ? b.text : '')).join('\n');
+      expect(searchOnText).toContain('search_on');
+
+      // Follow-up omitting both q and search_on succeeds without search_on_without_query.
+      const followUp = await runToolContract(inaturalistSearchObservations, {
+        taxon_id: 48662,
+        place_id: 31,
+        per_page: 1,
+      });
+      expect(followUp.isError).toBeFalsy();
+      expect(followUp.structuredContent).toMatchObject({ shown: 1 });
+
+      // Whitespace and punctuation queries without search_on run upstream (1 request each) and omit search_on from the notice.
+      for (const q of ['!!!', ' ', '\t', '\u00a0']) {
+        const before = http.calls.length;
+        const withoutSearchOn = await runToolContract(inaturalistSearchObservations, {
+          q,
+          per_page: 1,
+        });
+        expect(withoutSearchOn.isError).toBeFalsy();
+        expect(http.calls.length - before).toBe(1);
+        const notice = (withoutSearchOn.structuredContent as { notice?: string }).notice ?? '';
+        expect(notice).toContain('no letters or numbers');
+        expect(notice).toContain('omit q');
+        expect(notice).not.toContain('search_on');
+        expect(notice).not.toContain('Only research-grade');
+      }
+    } finally {
+      http.restore();
+    }
+  });
+
+  it('composes clamp, radius, ignored-array, annotation, captive-cohort, and inactive-taxon notices ahead of the non-alphanumeric zero-hit notice, while leaving past-end and cursor notices untouched', async () => {
+    const http = createFetchMock([
+      {
+        match: (req) => {
+          const url = new URL(req.url);
+          return (
+            url.origin === 'https://api.inaturalist.org' && url.pathname === '/v1/observations'
+          );
+        },
+        respond: () => Response.json({ total_results: 0, page: 1, per_page: 200, results: [] }),
+      },
+      {
+        match: (req) => {
+          const url = new URL(req.url);
+          return url.origin === 'https://api.inaturalist.org' && url.pathname === '/v1/taxa/5112';
+        },
+        respond: () =>
+          Response.json({
+            results: [{ id: 5112, is_active: false, current_synonymous_taxon_ids: [1579017] }],
+          }),
+      },
+      {
+        match: 'https://api.inaturalist.org/v1/controlled_terms',
+        respond: () =>
+          Response.json({
+            results: [
+              { id: 1, label: 'Life Stage', multivalued: false, values: [] },
+              { id: 9, label: 'Sex', multivalued: false, values: [] },
+            ],
+          }),
+      },
+    ]);
+    vi.mocked(getINaturalistService).mockReturnValue(
+      new INaturalistService({
+        userAgent: 'inaturalist-mcp-server/test (+https://example.test)',
+        minRequestIntervalMs: 0,
+        maxConcurrentRequests: 4,
+        dailyRequestBudget: 1000,
+      }),
+    );
+    http.install();
+    try {
+      const composed = await runToolContract(inaturalistSearchObservations, {
+        q: '...',
+        search_on: 'description',
+        per_page: 201,
+        lat: 47.6,
+        lng: -122.3,
+        radius: 30_000,
+        license: [],
+        term_id: [1, 9],
+        captive: true,
+        quality_grade: ['research'],
+        taxon_id: 5112,
+      });
+      expect(composed.isError).toBeFalsy();
+      const notice = (composed.structuredContent as { notice?: string }).notice ?? '';
+      const expectedOrder = [
+        'per_page 201 was clamped to 200.',
+        'radius 30000 was clamped to 20040.',
+        'license was empty and ignored',
+        'Multiple annotation values match any one annotation',
+        CAPTIVE_COHORT,
+        'taxon_id 5112 is inactive',
+        'no letters or numbers',
+      ];
+      const positions = expectedOrder.map((part) => notice.indexOf(part));
+      expect(positions.every((p) => p >= 0)).toBe(true);
+      expect(positions).toEqual([...positions].sort((a, b) => a - b));
+    } finally {
+      http.restore();
+    }
+
+    vi.mocked(getINaturalistService).mockReturnValue(asService(fake));
+    fake.searchObservations.mockResolvedValueOnce({ total: 1445, observations: [] });
+    const pastEnd = await runToolContract(inaturalistSearchObservations, {
+      q: '🦋',
+      page: 200,
+      per_page: 10,
+    });
+    expect((pastEnd.structuredContent as { notice?: string }).notice).toContain(
+      'Page 200 is past the end',
+    );
+
+    fake.searchObservations.mockResolvedValueOnce({ total: 0, observations: [] });
+    const cursorEnd = await runToolContract(inaturalistSearchObservations, {
+      q: '...',
+      cursor: '10',
+    });
+    expect((cursorEnd.structuredContent as { notice?: string }).notice).toContain(
+      'id-descending walk is complete',
+    );
+  });
+});
+
+describe('query scanner timing', () => {
+  const SIZES = [5_000, 10_000, 20_000, 40_000, 80_000, 160_000, 320_000];
+  const SIZE_CPU_BOUND_MICROS = 2_000_000;
+  const NO_WALL_CLOCK_TIMEOUT = 0;
+  const shapes = [
+    {
+      build: (size: number) => '9'.repeat(size),
+      numeric: true,
+      blank: false,
+      alphanumeric: true,
+    },
+    {
+      build: (size: number) => '!'.repeat(size),
+      numeric: false,
+      blank: false,
+      alphanumeric: false,
+    },
+    {
+      build: (size: number) => `${'§1 x'.repeat(Math.ceil(size / 4)).slice(0, size)}\ny`,
+      numeric: false,
+      blank: false,
+      alphanumeric: true,
+    },
+    {
+      build: (size: number) => '  \r\n'.repeat(Math.ceil(size / 4)).slice(0, size),
+      numeric: false,
+      blank: true,
+      alphanumeric: false,
+    },
+  ];
+
+  it.each(shapes.map((entry, index) => ({ ...entry, index })))(
+    'bounds query regex and zero-hit scanner work across doubling sizes, shape $index',
+    async ({ build, numeric, blank, alphanumeric }) => {
+      fake.searchObservations.mockResolvedValue({ total: 0, observations: [] });
+      const timings: number[] = [];
+      for (const size of SIZES) {
+        const value = build(size);
+        const warmCtx = createMockContext({ errors: inaturalistSearchObservations.errors });
+        isNumericTaxonQuery(value);
+        await inaturalistSearchObservations.handler(
+          inaturalistSearchObservations.input.parse({ ...SILENT_COHORT, q: value }),
+          warmCtx,
+        );
+
+        const start = process.threadCpuUsage();
+        for (let run = 0; run < 5; run++) {
+          expect(isNumericTaxonQuery(value)).toBe(numeric);
+          expect(value.trim() === '').toBe(blank);
+          const ctx = createMockContext({ errors: inaturalistSearchObservations.errors });
+          const parsed = inaturalistSearchObservations.input.parse({ ...SILENT_COHORT, q: value });
+          await inaturalistSearchObservations.handler(parsed, ctx);
+          const notice = String(getEnrichment(ctx).notice ?? '');
+          expect(notice.includes('no letters or numbers')).toBe(!alphanumeric);
+        }
+        const cpu = process.threadCpuUsage(start);
+        const micros = cpu.user + cpu.system;
+        expect(micros).toBeLessThan(SIZE_CPU_BOUND_MICROS);
+        timings.push(micros);
+      }
+      expect(timings.at(-1)! / Math.max(timings[0]!, 50)).toBeLessThan(256);
+    },
+    NO_WALL_CLOCK_TIMEOUT,
+  );
+});
+
+describe('working 0.4.0 valid listed annotation characterization', () => {
+  it('stays silent on valid listed pairs with hits and retains generic taxon annotation zero-hit guidance when a valid pair returns 0', async () => {
+    fake.searchObservations.mockResolvedValueOnce({
+      total: 5_755,
+      observations: [projectedObservation({ id: 401617560 })],
+    });
+    const hit = await runToolContract(inaturalistSearchObservations, {
+      place_id: 31,
+      taxon_id: 48662,
+      term_id: [1],
+      term_value_id: [6],
+      per_page: 1,
+    });
+    expect(hit.isError).toBeFalsy();
+    expect((hit.structuredContent as { notice?: string }).notice).not.toContain('belongs to');
+    expect((hit.structuredContent as { notice?: string }).notice).not.toContain('unlisted');
+
+    fake.searchObservations.mockResolvedValueOnce({ total: 0, observations: [] });
+    const zeroValid = await runToolContract(inaturalistSearchObservations, {
+      place_id: 31,
+      taxon_id: 48662,
+      term_id: [12],
+      term_value_id: [13],
+      per_page: 1,
+    });
+    expect(zeroValid.isError).toBeFalsy();
+    const zeroNotice = (zeroValid.structuredContent as { notice?: string }).notice ?? '';
+    expect(zeroNotice).toContain(
+      'No sightings carry that annotation. Check which annotations exist for this taxon with inaturalist_list_reference topic controlled_terms and taxon_id.',
+    );
+    expect(JSON.stringify(zeroValid.content)).toContain(
+      'Check which annotations exist for this taxon with inaturalist_list_reference topic controlled_terms and taxon_id.',
+    );
+  });
+});
+
+describe('issue #82 — annotation membership, unlisted, unchecked, and include: ["annotations"] reuse', () => {
+  const realControlledTermsPayload = {
+    total_results: 7,
+    results: [
+      {
+        id: 17,
+        label: 'Alive or Dead',
+        multivalued: false,
+        values: [
+          { id: 18, label: 'Alive', blocking: false },
+          { id: 19, label: 'Dead', blocking: false },
+          { id: 20, label: 'Cannot Be Determined', blocking: false },
+        ],
+      },
+      {
+        id: 1,
+        label: 'Life Stage',
+        multivalued: false,
+        values: [
+          { id: 2, label: 'Adult', blocking: false },
+          { id: 6, label: 'Larva', blocking: false },
+        ],
+      },
+      {
+        id: 22,
+        label: 'Evidence of Presence',
+        multivalued: true,
+        values: [{ id: 24, label: 'Organism', blocking: false }],
+      },
+      {
+        id: 12,
+        label: 'Flowers and Fruits',
+        multivalued: true,
+        values: [{ id: 13, label: 'Flowers', blocking: false }],
+      },
+      {
+        id: 9,
+        label: 'Sex',
+        multivalued: false,
+        values: [
+          { id: 10, label: 'Female', blocking: false },
+          { id: 11, label: 'Male', blocking: false },
+          { id: 20, label: 'Cannot Be Determined', blocking: false },
+        ],
+      },
+    ],
+  };
+
+  it('discloses unowned values on empty ([1]+[18]) and nonempty partial-drop ([1]+[6,18]) searches, suppressing generic pairing hint on zero hits', async () => {
+    const http = createFetchMock([
+      {
+        match: (req) => {
+          const url = new URL(req.url);
+          return (
+            url.origin === 'https://api.inaturalist.org' &&
+            url.pathname === '/v1/observations' &&
+            url.searchParams.get('term_value_id') === '18'
+          );
+        },
+        respond: () => Response.json({ total_results: 0, results: [] }),
+      },
+      {
+        match: (req) => {
+          const url = new URL(req.url);
+          return (
+            url.origin === 'https://api.inaturalist.org' &&
+            url.pathname === '/v1/observations' &&
+            url.searchParams.get('term_value_id') === '6,18'
+          );
+        },
+        respond: () =>
+          Response.json({
+            total_results: 5_755,
+            results: [rawObservation({ id: 401617560 })],
+          }),
+      },
+      {
+        match: 'https://api.inaturalist.org/v1/controlled_terms',
+        respond: () => Response.json(realControlledTermsPayload),
+      },
+      {
+        match: 'https://api.inaturalist.org/v1/taxa/48662',
+        respond: () =>
+          Response.json({ results: [{ id: 48662, name: 'Danaus plexippus', is_active: true }] }),
+      },
+    ]);
+    vi.mocked(getINaturalistService).mockReturnValue(
+      new INaturalistService({
+        userAgent: 'inaturalist-mcp-server/test (+https://example.test)',
+        minRequestIntervalMs: 0,
+        maxConcurrentRequests: 4,
+        dailyRequestBudget: 1000,
+      }),
+    );
+    const sharedState = createMockContext().state;
+    http.install();
+    try {
+      const zeroMismatch = await runToolContract(inaturalistSearchObservations, {
+        place_id: 31,
+        taxon_id: 48662,
+        term_id: [1],
+        term_value_id: [18],
+        per_page: 1,
+      });
+      expect(zeroMismatch.isError).toBeFalsy();
+      const zeroNotice = (zeroMismatch.structuredContent as { notice?: string }).notice ?? '';
+      expect(zeroNotice).toContain('18 (Alive)');
+      expect(zeroNotice).toContain('17 (Alive or Dead)');
+      expect(zeroNotice).not.toContain('No sightings carry that annotation.');
+      expect(JSON.stringify(zeroMismatch.content)).toContain('17 (Alive or Dead)');
+
+      const partialDrop = await runToolContract(inaturalistSearchObservations, {
+        place_id: 31,
+        taxon_id: 48662,
+        term_id: [1],
+        term_value_id: [6, 18],
+        per_page: 1,
+      });
+      expect(partialDrop.isError).toBeFalsy();
+      expect(partialDrop.structuredContent).toMatchObject({
+        total_results: 5_755,
+        shown: 1,
+        observations: [{ id: 401617560 }],
+      });
+      const partialNotice = (partialDrop.structuredContent as { notice?: string }).notice ?? '';
+      expect(partialNotice).toContain('Multiple annotation values match any one annotation');
+      expect(partialNotice).toContain('18 (Alive)');
+      expect(partialNotice).toContain('17 (Alive or Dead)');
+      expect(JSON.stringify(partialDrop.content)).toContain('18 (Alive)');
+
+      // Shared ctx.state warms taxa/48662 and controlled_terms once, then runs repeat search in 1 request.
+      const ctx1 = createMockContext({ errors: inaturalistSearchObservations.errors });
+      Object.assign(ctx1, { state: sharedState });
+      await inaturalistSearchObservations.handler(
+        inaturalistSearchObservations.input.parse({
+          place_id: 31,
+          taxon_id: 48662,
+          term_id: [1],
+          term_value_id: [18],
+          per_page: 1,
+        }),
+        ctx1,
+      );
+      const callsAfterWarm = http.calls.length;
+      const ctx2 = createMockContext({ errors: inaturalistSearchObservations.errors });
+      Object.assign(ctx2, { state: sharedState });
+      await inaturalistSearchObservations.handler(
+        inaturalistSearchObservations.input.parse({
+          place_id: 31,
+          taxon_id: 48662,
+          term_id: [1],
+          term_value_id: [6, 18],
+          per_page: 1,
+        }),
+        ctx2,
+      );
+      expect(http.calls.length - callsAfterWarm).toBe(1);
+    } finally {
+      http.restore();
+    }
+  });
+
+  it('covers dual-owner value 20, unlisted [999]/[1,999], unchecked degradation, 0 supplemental calls on primary failure, and composition with #86 and #89', async () => {
+    fake.searchObservations.mockResolvedValue({
+      total: 1,
+      observations: [
+        projectedObservation({
+          id: 407980251,
+          obscured: true,
+          coordinate: { lat: 35.78, lng: -83.58, accuracy_m: 28_649 },
+        }),
+      ],
+    });
+    const dualOwnerAndAcc = await runToolContract(inaturalistSearchObservations, {
+      term_id: [1],
+      term_value_id: [20],
+      acc_below: 100,
+    });
+    expect(dualOwnerAndAcc.isError).toBeFalsy();
+    const dualNotice = (dualOwnerAndAcc.structuredContent as { notice?: string }).notice ?? '';
+    expect(dualNotice).toContain('20 (Cannot Be Determined)');
+    expect(dualNotice).toContain('17 (Alive or Dead) and 9 (Sex)');
+    expect(dualNotice).toContain('obscuration: ["none"]');
+    expect(JSON.stringify(dualOwnerAndAcc.content)).toContain('17 (Alive or Dead) and 9 (Sex)');
+
+    const ownedBySex = await runToolContract(inaturalistSearchObservations, {
+      term_id: [9],
+      term_value_id: [20],
+    });
+    expect(ownedBySex.isError).toBeFalsy();
+    expect((ownedBySex.structuredContent as { notice?: string }).notice).toBeUndefined();
+
+    const partialUnlisted = await runToolContract(inaturalistSearchObservations, {
+      term_id: [1, 999, 999],
+    });
+    const unlistedNotice = (partialUnlisted.structuredContent as { notice?: string }).notice ?? '';
+    expect(unlistedNotice).toContain('Multiple annotation values match any one annotation');
+    expect(unlistedNotice).toContain('term_id 999 is unlisted in controlled_terms');
+    expect(unlistedNotice.match(/\b999\b/g)).toHaveLength(1);
+
+    // Degraded controlled_terms lookup emits unchecked notice, suppresses generic pairing hint on 0, and composes with #89 non-alphanumeric q.
+    fake.getControlledTermsSupplemental.mockResolvedValue(undefined);
+    fake.searchObservations.mockResolvedValue({ total: 0, observations: [] });
+    const uncheckedZero = await runToolContract(inaturalistSearchObservations, {
+      term_id: [1],
+      term_value_id: [18],
+    });
+    const uncheckedNotice = (uncheckedZero.structuredContent as { notice?: string }).notice ?? '';
+    expect(uncheckedNotice).toContain(
+      'Annotation IDs (term_id and term_value_id) were not checked against controlled_terms',
+    );
+    expect(uncheckedNotice).not.toContain('No sightings carry that annotation.');
+    expect(JSON.stringify(uncheckedZero.content)).toContain('not checked against controlled_terms');
+
+    const uncheckedWithPunctuationQ = await runToolContract(inaturalistSearchObservations, {
+      q: '...',
+      search_on: 'names',
+      term_id: [1],
+    });
+    const punctNotice =
+      (uncheckedWithPunctuationQ.structuredContent as { notice?: string }).notice ?? '';
+    expect(punctNotice).toContain('Annotation IDs (term_id) were not checked');
+    expect(punctNotice).toContain('no letters or numbers');
+
+    // Primary 422 failure makes 0 supplemental controlled_terms calls.
+    fake.getControlledTermsSupplemental.mockClear();
+    fake.searchObservations.mockRejectedValueOnce(
+      new McpError(JsonRpcErrorCode.ValidationError, 'Unknown place', {
+        reason: 'unknown_place_id',
+        retryable: false,
+      }),
+    );
+    const failedPrimary = await runToolContract(inaturalistSearchObservations, {
+      place_id: 99999999,
+      term_id: [1],
+      term_value_id: [18],
+    });
+    expect(failedPrimary.isError).toBe(true);
+    expect(fake.getControlledTermsSupplemental).not.toHaveBeenCalled();
+  });
+
+  it('runs unlisted IDs ([22] with [62]) upstream without rejecting and fetches /controlled_terms at most once with include: ["annotations"] even when ctx.state fails', async () => {
+    const http = createFetchMock([
+      {
+        match: (req) => {
+          const url = new URL(req.url);
+          return (
+            url.origin === 'https://api.inaturalist.org' && url.pathname === '/v1/observations'
+          );
+        },
+        respond: () =>
+          Response.json({
+            total_results: 1,
+            results: [
+              rawObservation({
+                id: 32397224,
+                annotations: [
+                  {
+                    controlled_attribute_id: 22,
+                    controlled_value_id: 62,
+                    user: { login: 'tiwane' },
+                  },
+                ],
+              }),
+            ],
+          }),
+      },
+      {
+        match: 'https://api.inaturalist.org/v1/controlled_terms',
+        respond: () => Response.json(realControlledTermsPayload),
+      },
+    ]);
+    vi.mocked(getINaturalistService).mockReturnValue(
+      new INaturalistService({
+        userAgent: 'inaturalist-mcp-server/test (+https://example.test)',
+        minRequestIntervalMs: 0,
+        maxConcurrentRequests: 4,
+        dailyRequestBudget: 1000,
+      }),
+    );
+    const brokenState = createMockContext().state;
+    const transportFailure = Object.assign(new Error('redis down'), { code: 'ECONNREFUSED' });
+    vi.spyOn(brokenState, 'get').mockRejectedValue(
+      new TypeError('fetch failed', { cause: transportFailure }),
+    );
+    vi.spyOn(brokenState, 'set').mockRejectedValue(
+      new TypeError('fetch failed', { cause: transportFailure }),
+    );
+    http.install();
+    try {
+      const result = await runToolContract(inaturalistSearchObservations, {
+        term_id: [22],
+        term_value_id: [62],
+        include: ['annotations'],
+        per_page: 1,
+      });
+      expect(result.isError).toBeFalsy();
+      expect(
+        http.calls.filter((call) => new URL(call.request.url).pathname === '/v1/controlled_terms'),
+      ).toHaveLength(1);
+      expect(result.structuredContent).toMatchObject({
+        total_results: 1,
+        observations: [
+          {
+            id: 32397224,
+            annotations: [
+              {
+                attribute: 'Evidence of Presence',
+                value: null,
+                attribute_id: 22,
+                value_id: 62,
+                by: 'tiwane',
+              },
+            ],
+          },
+        ],
+      });
+      const notice = (result.structuredContent as { notice?: string }).notice ?? '';
+      expect(notice).toContain('term_value_id 62 is unlisted in controlled_terms');
+      expect(notice.toLowerCase()).not.toContain('invalid');
+      expect(JSON.stringify(result.content)).toContain(
+        'term_value_id 62 is unlisted in controlled_terms',
+      );
+
+      // Even when ctx.state.get and ctx.state.set reject with transport faults, /controlled_terms is fetched only once.
+      const beforeBroken = http.calls.length;
+      const brokenCtx = createMockContext({ errors: inaturalistSearchObservations.errors });
+      Object.assign(brokenCtx, { state: brokenState });
+      await inaturalistSearchObservations.handler(
+        inaturalistSearchObservations.input.parse({
+          term_id: [22],
+          term_value_id: [62],
+          include: ['annotations'],
+          per_page: 1,
+        }),
+        brokenCtx,
+      );
+      const brokenControlledTermCalls = http.calls
+        .slice(beforeBroken)
+        .filter((call) => new URL(call.request.url).pathname === '/v1/controlled_terms');
+      expect(brokenControlledTermCalls).toHaveLength(1);
+      expect(getEnrichment(brokenCtx).notice).toContain(
+        'term_value_id 62 is unlisted in controlled_terms',
+      );
     } finally {
       http.restore();
     }

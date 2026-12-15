@@ -904,6 +904,111 @@ describe('projectObservation', () => {
     expect(observation.obscured).toBe(true);
     expect(observation.coordinate).toEqual({ lat: 47.6, lng: -122.3, accuracy_m: 26_839 });
   });
+
+  it('omits place_ids by default even when upstream includes public place_ids', () => {
+    const open = projectObservation({
+      ...rawObservation({
+        id: 137093687,
+        location: '39.9307710943,-83.0054656336',
+        public_positional_accuracy: 279,
+        obscured: false,
+      }),
+      place_ids: [1, 31, 356, 97394],
+    } as Parameters<typeof projectObservation>[0]);
+    const obscured = projectObservation(
+      {
+        ...rawObservation({
+          id: 407980251,
+          location: '35.7830523717,-83.5813089058',
+          public_positional_accuracy: 28_649,
+          obscured: true,
+          geoprivacy: 'obscured',
+          taxon_geoprivacy: 'obscured',
+        }),
+        place_ids: [1, 45, 72645, 97394],
+      } as Parameters<typeof projectObservation>[0],
+      { detail: true },
+    );
+    expect(open).not.toHaveProperty('place_ids');
+    expect(obscured).not.toHaveProperty('place_ids');
+    expect(open.coordinate).toEqual({
+      lat: 39.9307710943,
+      lng: -83.0054656336,
+      accuracy_m: 279,
+    });
+    expect(obscured.coordinate).toEqual({
+      lat: 35.7830523717,
+      lng: -83.5813089058,
+      accuracy_m: 28_649,
+    });
+  });
+
+  it('projects upstream public place_ids verbatim on search and detail records when "place_ids" is included', () => {
+    const openIds = [
+      1, 31, 356, 9853, 51894, 59613, 59651, 59956, 61551, 64422, 64423, 66741, 81418, 81457, 82256,
+      82257, 97394, 116535, 118423, 148218, 229335,
+    ];
+    const obscuredIds = [
+      1, 45, 2422, 9853, 50853, 51894, 52250, 57106, 59613, 61551, 63887, 64423, 66741, 72645,
+      81418, 82256, 82257, 90754, 95097, 97394, 111970, 117815, 121080, 121699, 124637, 127684,
+      128746, 135019, 137097, 143515,
+    ];
+    const rawOpenInput = [...openIds];
+    for (const detail of [false, true]) {
+      const open = projectObservation(
+        rawObservation({
+          id: 137093687,
+          location: '39.9307710943,-83.0054656336',
+          public_positional_accuracy: 279,
+          obscured: false,
+          place_ids: rawOpenInput,
+        }),
+        { include: new Set(['place_ids']), detail },
+      );
+      expect(open.place_ids).toEqual(openIds);
+      expect(open.place_ids).not.toBe(rawOpenInput);
+
+      const obscured = projectObservation(
+        rawObservation({
+          id: 407980251,
+          location: '35.7830523717,-83.5813089058',
+          public_positional_accuracy: 28_649,
+          obscured: true,
+          geoprivacy: 'obscured',
+          taxon_geoprivacy: 'obscured',
+          place_ids: obscuredIds,
+        }),
+        { include: new Set(['place_ids']), detail },
+      );
+      expect(obscured.place_ids).toEqual(obscuredIds);
+    }
+  });
+
+  it('projects place_ids as [] when "place_ids" is included on private or sparse records', () => {
+    const privateObs = projectObservation(
+      rawObservation({
+        id: 420343475,
+        place_guess: null,
+        location: null,
+        public_positional_accuracy: 28_874,
+        obscured: true,
+        geoprivacy: 'private',
+        place_ids: [],
+      }),
+      { include: new Set(['place_ids']) },
+    );
+    expect(privateObs.coordinate).toBeNull();
+    expect(privateObs.place_ids).toEqual([]);
+
+    expect(
+      projectObservation(rawObservation({ id: 3, place_ids: null }), {
+        include: new Set(['place_ids']),
+      }).place_ids,
+    ).toEqual([]);
+    expect(projectObservation({ id: 4 }, { include: new Set(['place_ids']) }).place_ids).toEqual(
+      [],
+    );
+  });
 });
 
 describe('threadCap — the batch-shared identification/comment budget', () => {

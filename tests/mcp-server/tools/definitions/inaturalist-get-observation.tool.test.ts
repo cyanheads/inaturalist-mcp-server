@@ -591,6 +591,123 @@ describe('the batch-shared thread cap, on both surfaces', () => {
     expect(text).toContain('**Outlinks:** none\n');
   });
 
+  it('omits place_ids on both surfaces when place_ids is not in include', async () => {
+    const rawWithPlaceIds = {
+      ...rawObservation({
+        id: 137093687,
+        uri: 'https://www.inaturalist.org/observations/137093687',
+      }),
+      place_ids: [1, 31, 356, 97394],
+    } as RawObservation;
+    const result = await call([rawWithPlaceIds], { observation_id: [137093687] });
+
+    expect(result.isError).toBeFalsy();
+    const [record] = structured(result).observations;
+    expect(record).not.toHaveProperty('place_ids');
+    expect(textOf(result)).not.toContain('**Place IDs:**');
+  });
+
+  it('expands public place_ids uncapped on open, obscured, and private records across array pages with 0 extra requests', async () => {
+    const openPlaceIds = [
+      1, 31, 356, 9853, 51894, 59613, 59651, 59956, 61551, 64422, 64423, 66741, 81418, 81457, 82256,
+      82257, 97394, 116535, 118423, 148218, 229335,
+    ];
+    const obscuredPlaceIds = [
+      1, 45, 2422, 9853, 50853, 51894, 52250, 57106, 59613, 61551, 63887, 64423, 66741, 72645,
+      81418, 82256, 82257, 90754, 95097, 97394, 111970, 117815, 121080, 121699, 124637, 127684,
+      128746, 135019, 137097, 143515,
+    ];
+    const records: RawObservation[] = [
+      rawObservation({
+        id: 137093687,
+        uri: 'https://www.inaturalist.org/observations/137093687',
+        location: '39.9307710943,-83.0054656336',
+        public_positional_accuracy: 279,
+        obscured: false,
+        place_ids: openPlaceIds,
+        identifications: Array.from({ length: 6 }, (_, i) => rawIdentification({ id: 100 + i })),
+      }),
+      rawObservation({
+        id: 407980251,
+        uri: 'https://www.inaturalist.org/observations/407980251',
+        location: '35.7830523717,-83.5813089058',
+        public_positional_accuracy: 28_649,
+        obscured: true,
+        geoprivacy: 'obscured',
+        taxon_geoprivacy: 'obscured',
+        place_ids: obscuredPlaceIds,
+        identifications: [rawIdentification({ id: 200 })],
+      }),
+      rawObservation({
+        id: 420343475,
+        uri: 'https://www.inaturalist.org/observations/420343475',
+        place_guess: null,
+        location: null,
+        public_positional_accuracy: 28_874,
+        obscured: true,
+        geoprivacy: 'private',
+        quality_grade: 'needs_id',
+        place_ids: [],
+        identifications: [rawIdentification({ id: 300 })],
+      }),
+    ];
+
+    const http = upstreamServing(records);
+    http.install();
+    try {
+      const page1 = await runToolContract(inaturalistGetObservation, {
+        observation_id: [137093687, 407980251, 420343475],
+        include: ['identifications', 'place_ids'],
+        array_limit: 4,
+      });
+      expect(page1.isError).toBeFalsy();
+      expect(http.calls).toHaveLength(1);
+
+      const page1Obs = (
+        page1.structuredContent as {
+          observations: (WireRecord & { place_ids?: number[] })[];
+          next_array_offset: number | null;
+        }
+      ).observations;
+      expect(page1Obs[0]?.place_ids).toEqual(openPlaceIds);
+      expect(page1Obs[0]?.identifications_shown).toBe(4);
+      expect(page1Obs[1]?.place_ids).toEqual(obscuredPlaceIds);
+      expect(page1Obs[2]?.place_ids).toEqual([]);
+
+      const page1Text = textOf(page1);
+      expect(page1Text).toContain(`**Place IDs:** ${openPlaceIds.join(', ')}`);
+      expect(page1Text).toContain(`**Place IDs:** ${obscuredPlaceIds.join(', ')}`);
+      expect(page1Text).toContain('**Place IDs:** none');
+
+      const page2 = await runToolContract(inaturalistGetObservation, {
+        observation_id: [137093687, 407980251, 420343475],
+        include: ['identifications', 'place_ids'],
+        array_limit: 4,
+        array_offset: 4,
+      });
+      expect(page2.isError).toBeFalsy();
+      expect(http.calls).toHaveLength(2);
+      const page2Obs = (
+        page2.structuredContent as {
+          observations: (WireRecord & { place_ids?: number[] })[];
+        }
+      ).observations;
+      expect(page2Obs[0]?.identifications_shown).toBe(2);
+      expect(page2Obs[0]?.place_ids).toEqual(openPlaceIds);
+      expect(page2Obs[1]?.place_ids).toEqual(obscuredPlaceIds);
+      expect(page2Obs[2]?.place_ids).toEqual([]);
+
+      const invalid = await runToolContract(
+        inaturalistGetObservation as Parameters<typeof runToolContract>[0],
+        { observation_id: [137093687], include: ['private_place_ids'] },
+      );
+      expect(invalid.isError).toBe(true);
+      expect(http.calls).toHaveLength(2);
+    } finally {
+      http.restore();
+    }
+  });
+
   it('carries datatype and the five-field taxon of a taxon-type field on both surfaces', async () => {
     const record = rawObservation({
       id: 412088410,
@@ -812,11 +929,11 @@ describe('the batch-shared thread cap, on both surfaces', () => {
       expect(text).toContain('**Array page:** array_offset 40 · next_array_offset 80');
     });
 
-    it('returns the newest 40 identifications at array_offset identifications_total − 40', async () => {
+    it('returns the newest 40 identifications on a single-ID call at array_offset max(0, identifications_total − array_limit)', async () => {
       const result = await call([long(1, { ids: 1139, comments: 5 })], {
         observation_id: [1],
         include: ['identifications'],
-        array_offset: 1099,
+        array_offset: Math.max(0, 1139 - 40),
       });
 
       const wire = paged(result);
@@ -829,8 +946,25 @@ describe('the batch-shared thread cap, on both surfaces', () => {
       expect(textOf(result)).toContain(
         '**Array page:** array_offset 1099 · next_array_offset null — no capped array continues past this page',
       );
+
+      const shortResult = await call([long(322_087_318, { ids: 9 })], {
+        observation_id: [322_087_318],
+        include: ['identifications'],
+        array_offset: Math.max(0, 9 - 40),
+      });
+      const shortWire = paged(shortResult);
+      expect(ids(shortWire.observations[0]?.identifications)).toEqual(range(32_208_731_800_000, 9));
+      expect(shortWire.next_array_offset).toBeNull();
+      expect(shortWire.notice).toBeUndefined();
+
       const described = inaturalistGetObservation.input.shape.array_offset.description ?? '';
-      expect(described).toContain('identifications_total minus array_limit');
+      expect(described).toContain('max(0,');
+      expect(described).toContain('applied array_limit');
+      expect(described).toContain('identifications_total');
+      expect(described).toContain('comments_total');
+      expect(described).toContain('observation_fields_total');
+      expect(described).toContain('next_array_offset');
+      expect(described).not.toContain('identifications_total minus array_limit');
     });
 
     it('returns every array whole at array_limit 1500, with next_array_offset null', async () => {

@@ -234,7 +234,7 @@ export const ObservationSchema = z
     identifications_count: z
       .number()
       .describe(
-        'Tally against the community taxon: agreements + disagreements. Excludes the observer and neutral/withdrawn ids; thread size is identifications_total on inaturalist_get_observation.',
+        'Tally against the community taxon: agreements + disagreements. agreements omits the observer’s matching identification, whereas disagreements can include an observer’s conflicting identification; neutral and withdrawn identifications are excluded. Thread size is identifications_total on inaturalist_get_observation.',
       ),
     agreements: z
       .number()
@@ -264,6 +264,12 @@ export const ObservationSchema = z
       .array(SoundSchema)
       .optional()
       .describe('Audio recordings. Present when "sounds" was included.'),
+    place_ids: z
+      .array(z.number())
+      .optional()
+      .describe(
+        'Upstream public containing place IDs when "place_ids" was included; empty when the record carries no public location. When resolving a numeric place_id with inaturalist_resolve_name (type: "place"), select the candidate whose id equals that place_id, because short numeric queries also match place names containing the number.',
+      ),
     identifications: z
       .array(IdentificationSchema)
       .optional()
@@ -505,6 +511,11 @@ export function renderObservation(observation: ObservationOutput, arrayOffset = 
   if (observation.place_guess) {
     lines.push('**Observer’s locality text:**');
     lines.push(...blockquote(observation.place_guess));
+  }
+  if (observation.place_ids !== undefined) {
+    lines.push(
+      `**Place IDs:** ${observation.place_ids.length === 0 ? 'none' : observation.place_ids.join(', ')}`,
+    );
   }
 
   lines.push(

@@ -376,11 +376,14 @@ function projectObservationFields(
 /**
  * Projects one observation to roughly 450 bytes from the ~16 KB upstream record.
  *
- * `include` selects which embedded arrays survive; everything else — the
- * `non_owner_ids` near-duplicate of `identifications`, the 40 unlabelled
- * `place_ids`, the full 22-key `user` profile, `geojson`, votes, faves, flags —
- * is dropped outright. `outlinks`, the record's copies in external databases
- * such as its GBIF occurrence, is relayed in upstream order on every record.
+ * `include` selects which embedded arrays survive (`photos`, `annotations`,
+ * `sounds`, `place_ids`, `identifications`, `comments`); `place_ids` is omitted
+ * by default and relayed verbatim from upstream's public `place_ids` when
+ * requested (`[]` when absent or empty). Everything else — the `non_owner_ids`
+ * near-duplicate of `identifications`, the full 22-key `user` profile,
+ * `geojson`, votes, faves, flags — is dropped outright. `outlinks`, the record's
+ * copies in external databases such as its GBIF occurrence, is relayed in
+ * upstream order on every record.
  *
  * `arrayPage` bounds each included thread array — and, on the detail arm, the
  * filled observation fields — to one page of its entries in ascending `id`
@@ -449,6 +452,15 @@ export function projectObservation(
       ? { annotations: decodeAnnotations(raw.annotations, options.terms) }
       : {}),
     ...(include.has('sounds') ? { sounds: sounds.map(projectSound) } : {}),
+    ...(include.has('place_ids')
+      ? {
+          place_ids: Array.isArray(raw.place_ids)
+            ? raw.place_ids.filter(
+                (id): id is number => typeof id === 'number' && Number.isInteger(id),
+              )
+            : [],
+        }
+      : {}),
     ...(identifications
       ? {
           identifications: identifications.entries,
