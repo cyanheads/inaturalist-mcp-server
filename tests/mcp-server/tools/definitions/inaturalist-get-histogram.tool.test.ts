@@ -5,6 +5,7 @@
  * @module tests/mcp-server/tools/definitions/inaturalist-get-histogram.tool.test
  */
 
+import { z } from '@cyanheads/mcp-ts-core';
 import { JsonRpcErrorCode, McpError } from '@cyanheads/mcp-ts-core/errors';
 import {
   createFetchMock,
@@ -42,7 +43,34 @@ beforeEach(() => {
 
 afterEach(() => vi.useRealTimers());
 
+function zeroNotice(result: Awaited<ReturnType<typeof runToolContract>>): string {
+  const { notice } = z
+    .object({ total: z.literal(0), notice: z.string() })
+    .parse(result.structuredContent);
+  expect(result.content).toContainEqual({ type: 'text', text: expect.stringContaining(notice) });
+  return notice;
+}
+
 describe('absolute date windows', () => {
+  it.each([
+    [{ interval: 'hour', d1: '2020-01-24' }, 'observation-date d1/d2 2020-01-24…any end'],
+    [
+      { interval: 'day', date_field: 'created', created_d1: '2020-01-24' },
+      'upload-date created_d1/created_d2 2020-01-24…any end',
+    ],
+    [
+      { interval: 'month_of_year', d2: '2020-01-31' },
+      'observation-date d1/d2 any start…2020-01-31',
+    ],
+    [{ interval: 'week_of_year', d2: '2020-01-31' }, 'observation-date d1/d2 any start…2020-01-31'],
+  ] as const)('keeps supplied-only zero guidance for %j', async (args, bounds) => {
+    fake.getHistogram.mockResolvedValue([]);
+    const result = await runToolContract(inaturalistGetHistogram, args);
+    const notice = `Every bucket is zero — no records match the combined filters. The supplied ${bounds} may narrow the intersection; widen or drop those bounds. Relax quality_grade.`;
+    expect(result.structuredContent).toMatchObject({ total: 0, notice });
+    expect(JSON.stringify(result.content)).toContain(notice);
+  });
+
   it.each([
     ['year', '1926-11-01'],
     ['month', '1926-11-01'],
@@ -66,8 +94,82 @@ describe('absolute date windows', () => {
       expect(text).toContain(`generated d1=${start}`);
       expect(text).toContain('match the histogram window and other filters');
       expect(text).not.toContain('The supplied observation-date');
+      const guidance = 'Try an earlier d1 or a seasonal interval';
+      expect(result.structuredContent).toMatchObject({ notice: expect.stringContaining(guidance) });
+      expect(text).toContain(guidance);
     },
   );
+
+  it.each(['year', 'month', 'week', 'day', 'hour'] as const)(
+    'leads with the generated upload window remedy for %s alongside both upper bounds',
+    async (interval) => {
+      fake.getHistogram.mockResolvedValue([{ key: '2020-01-31', count: 0 }]);
+      const result = await runToolContract(inaturalistGetHistogram, {
+        interval,
+        date_field: 'created',
+        created_d2: '2020-01-31',
+        d2: '2019-12-31',
+        user_id: 1,
+        project_id: 185897,
+      });
+      const notice = zeroNotice(result);
+      expect(notice).toMatch(/^Try an earlier created_d1 or a seasonal interval/);
+      expect(notice).toContain('observation-date d2=2019-12-31');
+      expect(notice).toContain('upload-date created_d2=2020-01-31');
+      expect(notice).not.toContain('any start');
+      expect(notice).toContain('widen or drop those bounds');
+      expect(notice).toContain('Drop the observer filter');
+      expect(notice).toContain('Drop project_id');
+    },
+  );
+
+  it('leads with the observation window before date, taxon, area and grade remedies', async () => {
+    fake.getHistogram.mockResolvedValue([]);
+    const result = await runToolContract(inaturalistGetHistogram, {
+      interval: 'hour',
+      taxon_id: 6317,
+      place_id: 129928,
+      d2: '2020-01-31',
+      created_d1: '2024-02-02',
+    });
+    const notice = zeroNotice(result);
+    expect(notice).toMatch(/^Try an earlier d1 or a seasonal interval/);
+    expect(notice).toContain('generated d1=2020-01-24');
+    expect(notice).toContain('observation-date d2=2020-01-31');
+    expect(notice).toContain('upload-date created_d1/created_d2 2024-02-02…any end');
+    expect(notice).not.toContain('any start');
+    expect(notice).toContain('Confirm the taxon with inaturalist_resolve_name');
+    expect(notice).toContain('widen the area');
+    expect(notice).toContain('add "needs_id" to quality_grade');
+  });
+
+  it('keeps the combined window and other filters in view without supplied dates', async () => {
+    fake.getHistogram.mockResolvedValue([]);
+    const result = await runToolContract(inaturalistGetHistogram, {
+      interval: 'day',
+      term_id: [1],
+      iconic_taxa: ['Aves'],
+      captive: true,
+    });
+    const notice = zeroNotice(result);
+    expect(notice).toMatch(/^Try an earlier d1 or a seasonal interval/);
+    expect(notice).toContain('Captive and cultivated records');
+    expect(notice).toContain('match the histogram window and other filters');
+    expect(notice).toContain('the annotation filter and iconic_taxa Aves');
+    expect(notice).toContain('Check that each term_value_id');
+    expect(notice).toContain('Drop iconic_taxa');
+  });
+
+  it('offers a seasonal interval alone at the earliest supported start', async () => {
+    fake.getHistogram.mockResolvedValue([]);
+    const result = await runToolContract(inaturalistGetHistogram, {
+      interval: 'year',
+      d2: '0099-12-31',
+    });
+    const notice = zeroNotice(result);
+    expect(notice).toMatch(/^Try a seasonal interval/);
+    expect(notice).not.toContain('earlier');
+  });
 
   it.each([
     ['day', '2024-02-29', '2023-02-28'],
@@ -181,7 +283,8 @@ describe('absolute date windows', () => {
     const notice = String((result.structuredContent as { notice?: string }).notice);
     expect(notice).toContain('generated created_d1=2019-12-31');
     expect(notice).toContain('supplied observation-date d1/d2 2010-01-01…any end');
-    expect(notice).toContain('upload-date created_d1/created_d2 any start…2020-12-31');
+    expect(notice).toContain('upload-date created_d2=2020-12-31');
+    expect(notice).not.toContain('any start');
     expect(JSON.stringify(result.content)).toContain(notice);
   });
 
@@ -216,6 +319,10 @@ describe('absolute date windows', () => {
     });
     expect(JSON.stringify(result.content)).toContain('window_start');
     expect(JSON.stringify(result.content)).toContain('d1=2019-12-31');
+    const disclosure =
+      "Using generated d1=2019-12-31 as the histogram window start. total sums this window's upstream buckets, including any not shown.";
+    expect(result.structuredContent).toMatchObject({ notice: disclosure });
+    expect(JSON.stringify(result.content)).toContain(disclosure);
   });
 
   it('sends the generated upload start through the real service allowlist beside observation bounds', async () => {

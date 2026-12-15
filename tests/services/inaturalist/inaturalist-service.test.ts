@@ -51,6 +51,58 @@ afterEach(() => {
 });
 
 describe('parameter allowlist', () => {
+  it.each(['observations', 'observations/species_counts'] as const)(
+    'keeps the assigned taxon independent and rejects the any-identification parameter on %s',
+    (endpoint) => {
+      const service = internals(newService());
+      expect(service.buildUrl({ endpoint, params: { taxon_id: 5097 } })).toBe(
+        `https://api.inaturalist.org/v1/${endpoint}?taxon_id=5097`,
+      );
+      expect(() => service.buildUrl({ endpoint, params: { ident_taxon_id: [5097] } })).toThrow(
+        McpError,
+      );
+    },
+  );
+
+  it.each(['observations', 'observations/species_counts'] as const)(
+    'sends every identification taxon and preserves explicit score booleans on %s',
+    (endpoint) => {
+      const service = internals(newService());
+      for (const expected_nearby of [true, false]) {
+        const params = {
+          expected_nearby,
+          ident_taxon_id_exclusive: [1579017, 5097],
+          taxon_id: 5097,
+        };
+        expect(service.buildUrl({ endpoint, params })).toBe(
+          `https://api.inaturalist.org/v1/${endpoint}?expected_nearby=${expected_nearby}&ident_taxon_id_exclusive=1579017%2C5097&taxon_id=5097`,
+        );
+      }
+      expect(service.buildUrl({ endpoint, params: { ident_taxon_id_exclusive: [5097] } })).toBe(
+        `https://api.inaturalist.org/v1/${endpoint}?ident_taxon_id_exclusive=5097`,
+      );
+      expect(
+        service.buildUrl({
+          endpoint,
+          params: { ident_taxon_id_exclusive: [], expected_nearby: undefined, taxon_id: 5097 },
+        }),
+      ).toBe(`https://api.inaturalist.org/v1/${endpoint}?taxon_id=5097`);
+    },
+  );
+
+  it.each([
+    'observations/histogram',
+    'observations/observers',
+    'observations/identifiers',
+    'observations/popular_field_values',
+    'identifications/similar_species',
+  ] as const)('rejects identification taxon and score filters on %s', (endpoint) => {
+    const service = internals(newService());
+    for (const params of [{ ident_taxon_id_exclusive: [5097] }, { expected_nearby: false }]) {
+      expect(() => service.buildUrl({ endpoint, params })).toThrow(McpError);
+    }
+  });
+
   it('browses taxon names in ID order with rank and preserves sparse projection', async () => {
     const http = createFetchMock([
       {
@@ -296,6 +348,179 @@ describe('response cache', () => {
       await service.autocompleteTaxa({ q: 'monarch', limit: 5 }, ctx);
 
       expect(http.calls).toHaveLength(2);
+    } finally {
+      http.restore();
+    }
+  });
+});
+
+describe('supplemental taxon status', () => {
+  const profile = 'https://api.inaturalist.org/v1/taxa/5112';
+  const record = rawTaxon({ id: 5112, is_active: false, current_synonymous_taxon_ids: [1579017] });
+  const status = { is_active: false, current_synonymous_taxon_ids: [1579017] };
+
+  it.each(['profile', 'status'])(
+    'shares the raw six-hour cache with %s requested first',
+    async (first) => {
+      vi.useFakeTimers();
+      const http = createFetchMock([
+        { match: profile, respond: () => Response.json({ results: [record] }) },
+      ]);
+      http.install();
+      try {
+        const service = newService();
+        const ctx = createMockContext();
+        if (first === 'profile') await service.getTaxon(5112, ctx);
+        expect(await service.getTaxonLifecycle(5112, ctx)).toEqual(status);
+        expect(await service.getTaxon(5112, ctx)).toMatchObject({
+          ...status,
+          name: 'Danaus plexippus',
+        });
+        expect(http.calls).toHaveLength(1);
+        await vi.advanceTimersByTimeAsync(21_600_001);
+        const next = { ...createMockContext(), state: ctx.state };
+        expect(await service.getTaxonLifecycle(5112, next)).toEqual(status);
+        expect(http.calls).toHaveLength(2);
+      } finally {
+        http.restore();
+      }
+    },
+  );
+
+  it('leaves an occupied slot and the remaining primary budget alone', async () => {
+    const pending = Promise.withResolvers<Response>();
+    const started = Promise.withResolvers<void>();
+    const http = createFetchMock([
+      {
+        once: true,
+        match: /observations/,
+        respond: () => {
+          started.resolve();
+          return pending.promise;
+        },
+      },
+      { match: /observations/, respond: () => Response.json({ results: [] }) },
+    ]);
+    http.install();
+    try {
+      const service = newService({ maxConcurrentRequests: 1, dailyRequestBudget: 2 });
+      const ctx = createMockContext();
+      const primary = service.searchObservations({}, new Set(), ctx);
+      await started.promise;
+      expect(await service.getTaxonLifecycle(5112, ctx)).toEqual({});
+      pending.resolve(Response.json({ results: [] }));
+      await primary;
+      await service.searchObservations({}, new Set(), ctx);
+      expect(await service.getTaxonLifecycle(5112, ctx)).toEqual({});
+      expect(http.calls).toHaveLength(2);
+    } finally {
+      http.restore();
+    }
+  });
+
+  it('does not reserve a start while a primary arrives during pacing', async () => {
+    vi.useFakeTimers();
+    const http = createFetchMock([
+      { match: /observations/, respond: () => Response.json({ results: [] }) },
+    ]);
+    http.install();
+    try {
+      const service = newService({ minRequestIntervalMs: 1100 });
+      const ctx = createMockContext();
+      await service.searchObservations({}, new Set(), ctx);
+      const followup = service.getTaxonLifecycle(5112, ctx);
+      await vi.advanceTimersByTimeAsync(100);
+      const primary = service.searchObservations({}, new Set(), ctx);
+      await vi.advanceTimersByTimeAsync(1000);
+      expect(await followup).toEqual({});
+      await primary;
+      expect(http.calls).toHaveLength(2);
+      expect(http.calls[1]!.request.url).toBe('https://api.inaturalist.org/v1/observations');
+    } finally {
+      http.restore();
+    }
+  });
+
+  it('propagates programmer errors outside the transport boundary', async () => {
+    const ctx = createMockContext();
+    const error = new TypeError('invalid cache invocation');
+    vi.spyOn(ctx.state, 'get').mockRejectedValueOnce(error);
+    const http = createFetchMock([]);
+    http.install();
+    try {
+      await expect(newService().getTaxonLifecycle(5112, ctx)).rejects.toBe(error);
+      expect(http.calls).toHaveLength(0);
+    } finally {
+      http.restore();
+    }
+  });
+
+  it('uses the remaining deadline for the body after the primary and pacing', async () => {
+    vi.useFakeTimers();
+    const http = createFetchMock([
+      { match: /observations/, respond: () => Response.json({ results: [] }) },
+      {
+        match: profile,
+        respond: (request) =>
+          new Response(
+            new ReadableStream({
+              start(controller) {
+                request.signal.addEventListener(
+                  'abort',
+                  () => controller.error(request.signal.reason),
+                  { once: true },
+                );
+              },
+            }),
+          ),
+      },
+    ]);
+    http.install();
+    try {
+      const service = newService({ minRequestIntervalMs: 1100, maxConcurrentRequests: 1 });
+      const ctx = createMockContext();
+      await vi.advanceTimersByTimeAsync(53_000);
+      await service.searchObservations({}, new Set(), ctx);
+      const followup = service.getTaxonLifecycle(5112, ctx);
+      await vi.advanceTimersByTimeAsync(1099);
+      expect(http.calls).toHaveLength(1);
+      await vi.advanceTimersByTimeAsync(1);
+      expect(http.calls[1]!.request.signal.aborted).toBe(false);
+      await vi.advanceTimersByTimeAsync(900);
+      expect(http.calls[1]!.request.signal.aborted).toBe(true);
+      expect(await followup).toEqual({});
+      expect(await service.getTaxonLifecycle(5112, ctx)).toEqual({});
+      expect(http.calls).toHaveLength(2);
+    } finally {
+      http.restore();
+    }
+  });
+
+  it.each(['pacing', 'fetch'])('propagates cancellation during %s', async (phase) => {
+    vi.useFakeTimers();
+    const controller = new AbortController();
+    const http = createFetchMock([
+      { match: /observations/, respond: () => Response.json({ results: [] }) },
+      {
+        match: profile,
+        respond: () => {
+          controller.abort();
+          throw controller.signal.reason;
+        },
+      },
+    ]);
+    http.install();
+    try {
+      const service = newService({ minRequestIntervalMs: 1100 });
+      const ctx = createMockContext({ signal: controller.signal });
+      if (phase === 'pacing') await service.searchObservations({}, new Set(), ctx);
+      const result = expect(service.getTaxonLifecycle(5112, ctx)).rejects.toMatchObject({
+        name: 'AbortError',
+      });
+      await vi.advanceTimersByTimeAsync(0);
+      if (phase === 'pacing') controller.abort();
+      await result;
+      expect(http.calls).toHaveLength(1);
     } finally {
       http.restore();
     }

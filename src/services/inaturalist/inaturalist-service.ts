@@ -11,9 +11,10 @@
  */
 
 import { Buffer } from 'node:buffer';
-import type { Context } from '@cyanheads/mcp-ts-core';
+import { type Context, z } from '@cyanheads/mcp-ts-core';
 import {
   internalError,
+  JsonRpcErrorCode,
   McpError,
   rateLimited,
   serializationError,
@@ -68,6 +69,60 @@ import type {
 
 const BASE_URL = 'https://api.inaturalist.org/v1';
 const TIMEOUT_MS = 15_000;
+
+/** Includes pacing. Leave five seconds of the SDK's minute for rendering and transport. */
+const STATUS_BUDGET_MS = 4_000;
+const STATUS_CUTOFF_MS = 55_000;
+const TaxonStatusEnvelope = z.object({
+  results: z.tuple([
+    z.looseObject({
+      id: z.int(),
+      is_active: z.boolean(),
+      current_synonymous_taxon_ids: z.unknown().optional(),
+    }),
+  ]),
+});
+const SuccessorIds = z.array(z.int().positive()).nullish();
+
+/** A usable lifecycle can arrive alongside a broken profile. Only warm the
+ * shared profile cache when the fields consumed by projectTaxonDocument fit. */
+const Lineage = z.object({
+  id: z.int(),
+  name: z.string().nullish(),
+  rank: z.string().nullish(),
+  preferred_common_name: z.string().nullish(),
+  observations_count: z.number().nullish(),
+});
+const Listing = z.object({
+  status: z.string().nullish(),
+  authority: z.string().nullish(),
+  iucn: z.number().nullish(),
+  url: z.string().nullish(),
+  place: z.object({ name: z.string().nullish(), display_name: z.string().nullish() }).nullish(),
+});
+const GalleryPhoto = z.object({
+  url: z.string().nullish(),
+  square_url: z.string().nullish(),
+  medium_url: z.string().nullish(),
+  large_url: z.string().nullish(),
+  attribution: z.string().nullish(),
+  license_code: z.string().nullish(),
+});
+const CacheableProfile = Lineage.extend({
+  name: z.string().min(1),
+  rank_level: z.number().nullish(),
+  iconic_taxon_name: z.string().nullish(),
+  extinct: z.boolean().nullish(),
+  listed_taxa_count: z.number().nullish(),
+  vision: z.boolean().nullish(),
+  ancestors: z.array(Lineage).nullish(),
+  children: z.array(Lineage).nullish(),
+  conservation_statuses: z.array(Listing).nullish(),
+  conservation_status: Listing.nullish(),
+  taxon_photos: z.array(z.object({ photo: GalleryPhoto.nullish() })).nullish(),
+  wikipedia_summary: z.string().nullish(),
+  wikipedia_url: z.string().nullish(),
+});
 
 /**
  * Backoff calibrated to the rate-limited / degraded band rather than the
@@ -128,6 +183,8 @@ const OBSERVATION_FILTER_PARAMS = [
 const OBSERVER_PROJECT_PARAMS = ['user_id', 'user_login', 'project_id'] as const;
 
 const TAXON_STATUS_PARAMS = [
+  'ident_taxon_id_exclusive',
+  'expected_nearby',
   'hrank',
   'lrank',
   'csi',
@@ -230,9 +287,10 @@ const PARAMETER_ALLOWLIST: Readonly<Record<Endpoint, ReadonlySet<string>>> = {
  * species counts, leaderboards, and observation detail are deliberately absent —
  * freshness is what this server is for.
  */
+const TAXON_TTL_SECONDS = 21_600;
 const CACHE_TTL_SECONDS: Readonly<Partial<Record<Endpoint, number>>> = {
   controlled_terms: 86_400,
-  taxa: 21_600,
+  taxa: TAXON_TTL_SECONDS,
   'places/autocomplete': 21_600,
   'places/nearby': 21_600,
   'observations/histogram': 3_600,
@@ -270,6 +328,11 @@ function sleep(ms: number, signal: AbortSignal): Promise<void> {
     }, ms);
     signal.addEventListener('abort', onAbort, { once: true });
   });
+}
+
+/** Numeric taxon queries stay on autocomplete and have at most one match, even with a page. */
+export function isNumericTaxonQuery(q: string): boolean {
+  return Number.isInteger(Number(q));
 }
 
 export class INaturalistService {
@@ -359,6 +422,10 @@ export class INaturalistService {
   private async paced<T>(ctx: Context, run: () => Promise<T>): Promise<T> {
     this.consumeBudget();
     await this.acquireSlot();
+    return this.runInSlot(ctx, run);
+  }
+
+  private async runInSlot<T>(ctx: Context, run: () => Promise<T>): Promise<T> {
     try {
       await this.awaitStartWindow(ctx.signal);
       return await run();
@@ -402,15 +469,21 @@ export class INaturalistService {
     return `inat/${spec.endpoint}/${Buffer.from(url, 'utf8').toString('base64url')}`;
   }
 
+  /** Cache availability is optional. Programming errors and caller cancellation still propagate. */
+  private cacheFailure(message: string, key: string, err: unknown, ctx: Context): void {
+    ctx.signal.throwIfAborted();
+    // Node fetch wraps transport faults from a remote store in a TypeError.
+    if (err instanceof TypeError && !(err.cause instanceof Error && 'code' in err.cause)) throw err;
+    if (err instanceof ReferenceError || err instanceof RangeError) throw err;
+    ctx.log.debug(message, { key, error: err instanceof Error ? err.message : String(err) });
+  }
+
   /** Best-effort read; a miss and a storage failure both fall through to a live fetch. */
   private async readCache<T>(key: string, ctx: Context): Promise<T | null> {
     try {
       return await ctx.state.get<T>(key);
     } catch (err) {
-      ctx.log.debug('Cache read failed; falling through to a live fetch', {
-        key,
-        error: err instanceof Error ? err.message : String(err),
-      });
+      this.cacheFailure('Cache read failed; falling through to a live fetch', key, err, ctx);
       return null;
     }
   }
@@ -419,17 +492,13 @@ export class INaturalistService {
     try {
       await ctx.state.set(key, value, { ttl });
     } catch (err) {
-      ctx.log.debug('Cache write failed; the response is still returned', {
-        key,
-        error: err instanceof Error ? err.message : String(err),
-      });
+      this.cacheFailure('Cache write failed; the response is still returned', key, err, ctx);
     }
   }
 
   /**
-   * The one place an outbound request happens. Retry wraps fetch plus parse, and
-   * the pacing gate sits inside the retry so a retried attempt is spaced and
-   * budgeted like any other.
+   * Primary requests retry fetch plus parse. Every attempt passes through
+   * the same pacing gate and counts against the daily budget.
    */
   private async request<T>(spec: RequestSpec, ctx: Context): Promise<T> {
     const ttl = CACHE_TTL_SECONDS[spec.endpoint];
@@ -448,8 +517,12 @@ export class INaturalistService {
     const payload = await withRetry(
       () =>
         this.paced(ctx, async () => {
-          const response = await this.fetchJson(url, spec.endpoint, ctx);
-          return response as T;
+          try {
+            const response = await this.fetchJson(url, spec.endpoint, ctx);
+            return response as T;
+          } catch (err) {
+            throw mapUpstreamError(err);
+          }
         }),
       {
         operation: `INaturalist.${spec.endpoint}`,
@@ -463,18 +536,20 @@ export class INaturalistService {
     return payload;
   }
 
-  private async fetchJson(url: string, endpoint: Endpoint, ctx: Context): Promise<unknown> {
-    let text: string;
-    try {
-      const response = await fetchWithTimeout(url, TIMEOUT_MS, ctx, {
-        headers: { 'User-Agent': this.userAgent, Accept: 'application/json' },
-        signal: ctx.signal,
-        expectedStatuses: [...EXPECTED_STATUSES],
-      });
-      text = await response.text();
-    } catch (err) {
-      throw mapUpstreamError(err);
-    }
+  private async fetchJson(
+    url: string,
+    endpoint: Endpoint,
+    ctx: Context,
+    statusTimeoutMs?: number,
+  ): Promise<unknown> {
+    const response = await fetchWithTimeout(url, statusTimeoutMs ?? TIMEOUT_MS, ctx, {
+      // A redirect would spend another request outside the supplemental pacing slot.
+      redirect: statusTimeoutMs === undefined ? 'follow' : 'manual',
+      headers: { 'User-Agent': this.userAgent, Accept: 'application/json' },
+      signal: ctx.signal,
+      expectedStatuses: [...EXPECTED_STATUSES],
+    });
+    const text = await response.text();
 
     // An edge or maintenance page is upstream degradation, not malformed data,
     // so it is thrown as transient and the retry gets a chance to clear it.
@@ -531,7 +606,7 @@ export class INaturalistService {
     params: { q: string; rank?: string | undefined; limit: number; page?: number },
     ctx: Context,
   ): Promise<{ total: number; candidates: ResolvedCandidate[] }> {
-    const browse = params.page !== undefined && !Number.isInteger(Number(params.q));
+    const browse = params.page !== undefined && !isNumericTaxonQuery(params.q);
     const payload = await this.request<INaturalistEnvelope<RawTaxon>>(
       {
         endpoint: browse ? 'taxa' : 'taxa/autocomplete',
@@ -798,6 +873,76 @@ export class INaturalistService {
       ctx,
     );
     return projectTaxonDocument(payload.results?.[0]);
+  }
+
+  /**
+   * Best-effort follow-up to a successful scoped query. Read the profile cache
+   * before projection, since the profile defaults a missing is_active to false.
+   * Never let a mismatched or malformed follow-up populate the profile cache.
+   */
+  async getTaxonLifecycle(
+    taxonId: number,
+    ctx: Context,
+  ): Promise<ReturnType<typeof projectTaxonLifecycle>> {
+    ctx.signal.throwIfAborted();
+    const deadline = Math.min(
+      Date.now() + STATUS_BUDGET_MS,
+      Date.parse(ctx.timestamp) + STATUS_CUTOFF_MS,
+    );
+    const spec = { endpoint: 'taxa', path: String(taxonId) } as const;
+    const key = this.cacheKey(spec);
+    const cached = await this.readCache<unknown>(key, ctx);
+    ctx.signal.throwIfAborted();
+    const payload = cached ?? (await this.fetchTaxonStatus(this.buildUrl(spec), deadline, ctx));
+    ctx.signal.throwIfAborted();
+    const parsed = TaxonStatusEnvelope.safeParse(payload);
+    if (!parsed.success || parsed.data.results[0].id !== taxonId) return {};
+    const [raw] = parsed.data.results;
+    const ids = SuccessorIds.safeParse(raw.current_synonymous_taxon_ids);
+    if (!ids.success) {
+      return { is_active: raw.is_active };
+    }
+    if (cached === null && CacheableProfile.safeParse(raw).success) {
+      await this.writeCache(key, payload, TAXON_TTL_SECONDS, ctx);
+      ctx.signal.throwIfAborted();
+    }
+    return projectTaxonLifecycle({
+      is_active: raw.is_active,
+      current_synonymous_taxon_ids: ids.data ?? null,
+    });
+  }
+
+  /** Wait without reserving a slot or a start time. A primary arriving during the wait wins. */
+  private async fetchTaxonStatus(url: string, deadline: number, ctx: Context): Promise<unknown> {
+    if (this.nextStartAt >= deadline || this.active >= this.maxConcurrentRequests) return;
+    const delay = this.nextStartAt - Date.now();
+    if (delay > 0) await sleep(delay, ctx.signal);
+    ctx.signal.throwIfAborted();
+    const now = Date.now();
+    if (
+      now >= deadline ||
+      now < this.nextStartAt ||
+      this.active >= this.maxConcurrentRequests ||
+      this.waiting.length
+    )
+      return;
+    try {
+      this.consumeBudget();
+      this.active += 1;
+      return await this.runInSlot(ctx, () => this.fetchJson(url, 'taxa', ctx, deadline - now));
+    } catch (err) {
+      ctx.signal.throwIfAborted();
+      if (!(err instanceof McpError)) throw err;
+      if (
+        err.data?.errorSource !== 'FetchHttpError' &&
+        err.data?.reason !== 'rate_budget_exhausted' &&
+        err.code !== JsonRpcErrorCode.Timeout &&
+        err.code !== JsonRpcErrorCode.ServiceUnavailable &&
+        err.code !== JsonRpcErrorCode.SerializationError
+      )
+        throw err;
+      return;
+    }
   }
 }
 

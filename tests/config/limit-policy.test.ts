@@ -140,7 +140,7 @@ describe('limit policy', () => {
           [
             '--no-env-file',
             '--eval',
-            `const {z}=await import(${JSON.stringify(core)}); const p=await import(${JSON.stringify(source)}); const specs=[['resolve-name','inaturalistResolveName','limit'],['find-places','inaturalistFindPlaces','per_page'],['search-observations','inaturalistSearchObservations','per_page'],['get-species-counts','inaturalistGetSpeciesCounts','per_page'],['get-similar-species','inaturalistGetSimilarSpecies','limit'],['get-leaderboard','inaturalistGetLeaderboard','per_page'],['get-observation','inaturalistGetObservation','observation_id'],['get-observation','inaturalistGetObservation','array_limit']]; const schemas=[]; let searchValidation; for(const [file,name,field] of specs){ const tool=(await import(${JSON.stringify(toolsRoot)}+'inaturalist-'+file+'.tool.ts'))[name]; schemas.push(z.toJSONSchema(tool.input).properties[field]); if(file==='search-observations') searchValidation=[26,0,-1,2.5].map(per_page=>tool.input.safeParse({per_page}).success); } console.log(JSON.stringify({mode:p.clampLimits,schemas,searchValidation}));`,
+            `const {z}=await import(${JSON.stringify(core)}); const p=await import(${JSON.stringify(source)}); const specs=[['resolve-name','inaturalistResolveName','limit'],['find-places','inaturalistFindPlaces','per_page'],['search-observations','inaturalistSearchObservations','per_page'],['get-species-counts','inaturalistGetSpeciesCounts','per_page'],['get-similar-species','inaturalistGetSimilarSpecies','limit'],['get-leaderboard','inaturalistGetLeaderboard','per_page'],['get-observation','inaturalistGetObservation','observation_id'],['get-observation','inaturalistGetObservation','array_limit']]; const schemas=[]; let searchValidation; for(const [file,name,field] of specs){ const tool=(await import(${JSON.stringify(toolsRoot)}+'inaturalist-'+file+'.tool.ts'))[name]; schemas.push(z.toJSONSchema(tool.input).properties[field]); if(file==='search-observations') searchValidation=[201,0,-1,2.5].map(per_page=>tool.input.safeParse({per_page}).success); } console.log(JSON.stringify({mode:p.clampLimits,schemas,searchValidation}));`,
           ],
           { cwd, env, encoding: 'utf8', timeout: SUBPROCESS_TIMEOUT_MS },
         );
@@ -152,7 +152,7 @@ describe('limit policy', () => {
         expect(snapshot.mode).toBe(mode === 'true');
         expect(snapshot.searchValidation).toEqual([mode === 'true', false, false, false]);
         expect(snapshot.schemas.slice(0, 6).map((schema) => schema.maximum)).toEqual(
-          mode === 'false' ? [30, 30, 25, 50, 50, 250] : Array(6).fill(Number.MAX_SAFE_INTEGER),
+          mode === 'false' ? [500, 30, 200, 500, 50, 500] : Array(6).fill(Number.MAX_SAFE_INTEGER),
         );
         expect(snapshot.schemas[6]?.maxItems).toBe(mode === 'false' ? 10 : 100);
         expect(snapshot.schemas[7]?.maximum).toBe(
@@ -165,6 +165,40 @@ describe('limit policy', () => {
     // The subprocess's own timeout is the bound, plus a second for the temp-dir setup around it.
     SUBPROCESS_TIMEOUT_MS + 1_000,
   );
+  it('enforces each strict route ceiling at the input edge', async () => {
+    vi.stubEnv('INATURALIST_CLAMP_LIMITS', 'false');
+    vi.resetModules();
+    const { inaturalistResolveName: names } = await import(
+      '@/mcp-server/tools/definitions/inaturalist-resolve-name.tool.js'
+    );
+    for (const [args, cap] of [
+      [{ q: 'blue' }, 30],
+      [{ q: '48662', page: 1 }, 30],
+      [{ q: 'blue', page: 1 }, 500],
+      ...['place', 'project', 'user', 'any'].flatMap((type) => [
+        [{ q: 'blue', type }, 100] as const,
+        [{ q: '1', type, page: 1 }, 100] as const,
+      ]),
+    ] as const) {
+      expect(names.input.safeParse({ ...args, limit: cap }).success).toBe(true);
+      expect(names.input.safeParse({ ...args, limit: cap + 1 }).success).toBe(false);
+    }
+    const { inaturalistGetSpeciesCounts: counts } = await import(
+      '@/mcp-server/tools/definitions/inaturalist-get-species-counts.tool.js'
+    );
+    const { inaturalistGetLeaderboard: leaders } = await import(
+      '@/mcp-server/tools/definitions/inaturalist-get-leaderboard.tool.js'
+    );
+    for (const [schema, args] of [
+      [counts.input, {}],
+      [leaders.input, { kind: 'observers' }],
+      [leaders.input, { kind: 'identifiers' }],
+    ] as const) {
+      expect(schema.safeParse({ ...args, per_page: 500 }).success).toBe(true);
+      expect(schema.safeParse({ ...args, per_page: 501 }).success).toBe(false);
+    }
+    expect(add).not.toHaveBeenCalled();
+  });
   it.each(['true', 'false'])('validates safe positive integers in %s mode', async (mode) => {
     vi.stubEnv('INATURALIST_CLAMP_LIMITS', mode);
     vi.resetModules();
@@ -178,6 +212,39 @@ describe('limit policy', () => {
     for (const value of [0, -1, 2.5, Number.MAX_SAFE_INTEGER + 1, Infinity, NaN, '31'])
       expect(schema.safeParse(value).success).toBe(false);
     expect(schema.description).toContain('30');
+  });
+  it('records one clamp directly to the routed ceiling for overshoots above the shared maximum', async () => {
+    vi.stubEnv('INATURALIST_CLAMP_LIMITS', 'true');
+    vi.resetModules();
+    const { inaturalistResolveName: names } = await import(
+      '@/mcp-server/tools/definitions/inaturalist-resolve-name.tool.js'
+    );
+    const service = await import('@/services/inaturalist/inaturalist-service.js');
+    service.initINaturalistService();
+    const client = service.getINaturalistService();
+    vi.spyOn(client, 'autocompleteTaxa').mockResolvedValue({ total: 0, candidates: [] });
+    vi.spyOn(client, 'searchRecords').mockResolvedValue({ total: 0, candidates: [] });
+    for (const [input, applied] of [
+      [{ q: 'blue' }, 30],
+      [{ q: '48662', page: 2 }, 30],
+      [{ q: 'blue', type: 'any' }, 100],
+      [{ q: 'blue', page: 1 }, 500],
+    ] as const) {
+      add.mockClear();
+      const ctx = createMockContext({ errors: names.errors });
+      const log = vi.spyOn(ctx.log, 'info');
+      await names.handler(names.input.parse({ ...input, limit: 501 }), ctx);
+      expect(add).toHaveBeenCalledExactlyOnceWith(1, {
+        tool: 'inaturalist_resolve_name',
+        field: 'limit',
+      });
+      expect(log.mock.calls.filter(([message]) => message === 'Read limit clamped')).toEqual([
+        [
+          'Read limit clamped',
+          { tool: 'inaturalist_resolve_name', field: 'limit', requested: 501, applied },
+        ],
+      ]);
+    }
   });
   it('records one event only for an overshoot, with bounded labels', async () => {
     vi.stubEnv('INATURALIST_CLAMP_LIMITS', 'true');

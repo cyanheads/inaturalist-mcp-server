@@ -6,7 +6,12 @@
 
 import { tool, z } from '@cyanheads/mcp-ts-core';
 import { JsonRpcErrorCode } from '@cyanheads/mcp-ts-core/errors';
-import { applyLimit, LIMIT_CAPS, limitSchema } from '@/mcp-server/tools/limit-policy.js';
+import {
+  applyLimit,
+  clampLimits,
+  LIMIT_CAPS,
+  limitSchema,
+} from '@/mcp-server/tools/limit-policy.js';
 import {
   blankAsUnset,
   emptyPageNotice,
@@ -14,7 +19,10 @@ import {
 } from '@/mcp-server/tools/observation-filters.js';
 import { inlineText, PhotoSchema, renderPhoto } from '@/mcp-server/tools/observation-record.js';
 import { successorsText } from '@/mcp-server/tools/taxon-document.js';
-import { getINaturalistService } from '@/services/inaturalist/inaturalist-service.js';
+import {
+  getINaturalistService,
+  isNumericTaxonQuery,
+} from '@/services/inaturalist/inaturalist-service.js';
 import { RANKS } from '@/services/inaturalist/vocabularies.js';
 
 /** `/search` scopes by record kind through its `sources` parameter. */
@@ -34,41 +42,60 @@ const NO_RECORD_MATCH =
 const NO_ANY_MATCH =
   'Nothing matched that text across taxa, places, projects, or observers. Try fewer words or a different spelling.';
 
+function nameLimit(input: { type: string; page?: number | undefined; q: string }) {
+  if (input.type !== 'taxon') return LIMIT_CAPS.recordSearch;
+  return input.page === undefined || isNumericTaxonQuery(input.q)
+    ? LIMIT_CAPS.taxonAutocomplete
+    : LIMIT_CAPS.taxonBrowse;
+}
+
 export const inaturalistResolveName = tool('inaturalist_resolve_name', {
   description:
     'Resolve organism, place, project, or observer names to identifiers. Taxon lookup matches word starts within a name, not only its beginning; other types use cross-kind search with limited spelling tolerance. Without page, candidates retain relevance order. Explicit taxon pages browse name matches in ascending taxon-ID order; this can differ from autocomplete matching across languages. A miss returns found false with recovery guidance.',
   annotations: { readOnlyHint: true, openWorldHint: true },
 
-  input: z.object({
-    q: z
-      .string()
-      .min(1)
-      .max(100)
-      .describe(
-        'The name to resolve. Taxon queries match word starts within a name or an exact numeric taxon id; other types match record text with limited spelling tolerance.',
+  input: z
+    .object({
+      q: z
+        .string()
+        .min(1)
+        .max(100)
+        .describe(
+          'The name to resolve. Taxon queries match word starts within a name or an exact numeric taxon id; other types match record text with limited spelling tolerance.',
+        ),
+      type: blankAsUnset(
+        z.enum(['taxon', 'place', 'project', 'user', 'any']).default('taxon'),
+      ).describe(
+        'Which kind of record to resolve. "taxon" uses autocomplete unless an explicit page browses name matches in taxon-ID order; numeric taxon IDs always use autocomplete. Other types use scored cross-kind search, and "any" searches all kinds. For place geometry and containment, use inaturalist_find_places.',
       ),
-    type: blankAsUnset(
-      z.enum(['taxon', 'place', 'project', 'user', 'any']).default('taxon'),
-    ).describe(
-      'Which kind of record to resolve. "taxon" uses autocomplete unless an explicit page browses name matches in taxon-ID order; numeric taxon IDs always use autocomplete. Other types use scored cross-kind search, and "any" searches all kinds. For place geometry and containment, use inaturalist_find_places.',
-    ),
-    rank: blankAsUnset(z.enum(RANKS).optional()).describe(
-      'Restrict taxon candidates to one rank. Honoured only on type "taxon" — the cross-kind search has no rank filter.',
-    ),
-    limit: limitSchema(
-      LIMIT_CAPS.resolveName,
-      10,
-      'Maximum candidates to return, applied to every type.',
-    ),
-    page: z
-      .number()
-      .int()
-      .positive()
-      .optional()
-      .describe(
-        'Optional page for browsing beyond relevance-ranked suggestions. Taxon name pages use ascending taxon-ID order from page 1; numeric taxon IDs have only one page. Keep limit unchanged while paging. page × applied limit must not exceed 10,000.',
+      rank: blankAsUnset(z.enum(RANKS).optional()).describe(
+        'Restrict taxon candidates to one rank. Honoured only on type "taxon" — the cross-kind search has no rank filter.',
       ),
-  }),
+      limit: limitSchema(
+        LIMIT_CAPS.taxonBrowse,
+        10,
+        `Maximum candidates. Unpaged taxon names and numeric taxon IDs allow ${LIMIT_CAPS.taxonAutocomplete}, explicit taxon name pages allow ${LIMIT_CAPS.taxonBrowse}, and place, project, user and any allow ${LIMIT_CAPS.recordSearch}.`,
+      ),
+      page: z
+        .number()
+        .int()
+        .positive()
+        .optional()
+        .describe(
+          'Optional page for browsing beyond relevance-ranked suggestions. Taxon name pages use ascending taxon-ID order from page 1; numeric taxon IDs have only one page. Keep limit unchanged while paging. page × applied limit must not exceed 10,000.',
+        ),
+    })
+    .superRefine((input, ctx) => {
+      if (clampLimits) return;
+      const cap = nameLimit(input);
+      if (input.limit > cap && cap < LIMIT_CAPS.taxonBrowse) {
+        ctx.addIssue({
+          code: 'custom',
+          path: ['limit'],
+          message: `Use a limit of ${cap} or less for this lookup.`,
+        });
+      }
+    }),
 
   output: z.object({
     found: z
@@ -168,7 +195,7 @@ export const inaturalistResolveName = tool('inaturalist_resolve_name', {
       code: JsonRpcErrorCode.ValidationError,
       when: 'An explicit page multiplied by the applied limit exceeds 10,000.',
       recovery:
-        'Use an earlier page, narrow the query text, or add a taxon rank filter to keep the requested window within 10,000 candidates.',
+        'Use an earlier page so page × applied limit stays within 10,000 candidates. To refine the search, restart at page 1 with narrower query text or a rank filter (rank applies only to type taxon).',
     },
     {
       reason: 'rank_not_applicable',
@@ -195,12 +222,11 @@ export const inaturalistResolveName = tool('inaturalist_resolve_name', {
 
     const { applied: limit, notice } = applyLimit(
       input.limit,
-      LIMIT_CAPS.resolveName,
+      nameLimit(input),
       ctx,
       'inaturalist_resolve_name',
       'limit',
     );
-    if (notice) ctx.enrich.notice(notice);
     const lastPage = Math.floor(RESULT_WINDOW / limit);
     if (input.page !== undefined && input.page > lastPage) {
       throw ctx.fail('result_window_exceeded', 'page × applied limit must not exceed 10,000.');
@@ -219,45 +245,42 @@ export const inaturalistResolveName = tool('inaturalist_resolve_name', {
 
     ctx.enrich.total(result.total);
 
-    // The taxon autocomplete returns related taxa past its per_page, so limit
-    // is applied here on every route rather than trusted to upstream.
-    const numeric = input.type === 'taxon' && Number.isInteger(Number(input.q));
-    const candidates =
-      numeric && input.page !== undefined && input.page > 1
-        ? []
-        : result.candidates.slice(0, limit);
+    /** Autocomplete can include related taxa past its per_page. A numeric ID has one result at most. */
+    const numeric = input.type === 'taxon' && isNumericTaxonQuery(input.q);
+    const currentPage = input.page ?? 1;
+    const size = numeric ? 1 : limit;
+    const candidates = numeric && currentPage > 1 ? [] : result.candidates.slice(0, size);
     const total = numeric ? Math.min(result.total, 1) : result.total;
-    const offset = ((input.page ?? 1) - 1) * (numeric ? 1 : limit);
+    const offset = (currentPage - 1) * size;
     const truncated = candidates.length > 0 && offset + candidates.length < total;
     ctx.enrich({ truncated, shown: candidates.length, cap: limit });
-    if (candidates.length === 0 && total > 0 && input.page !== undefined) {
-      ctx.enrich.notice(
-        [
-          notice,
-          emptyPageNotice({
-            page: input.page,
-            perPage: numeric ? 1 : limit,
-            total,
-            noun: 'candidates',
-          }),
-        ]
-          .filter(Boolean)
-          .join(' '),
-      );
-      return { found: true, candidates };
-    }
-    if (candidates.length > 0) {
-      if (truncated) {
-        const recovery =
-          input.page === undefined
-            ? 'Narrow the text, add a taxon rank where applicable, or request page: 1 to browse further. Explicit taxon name pages use ascending taxon-ID order rather than relevance order.'
-            : input.page + 1 > lastPage
-              ? 'The 10,000-candidate paging window is exhausted. Narrow the query text or add a taxon rank where applicable.'
-              : `Request page ${input.page + 1} with the same limit to continue${input.type === 'taxon' ? ' in ascending taxon-ID order' : ''}.`;
-        ctx.enrich.notice([notice, recovery].filter(Boolean).join(' '));
+
+    const emptyPage = candidates.length === 0 && total > 0 && input.page !== undefined;
+    let recovery: string | undefined;
+    if (emptyPage) {
+      recovery =
+        numeric && currentPage > 1
+          ? 'Numeric taxon IDs have at most one match. Request page 1, the first and last page.'
+          : emptyPageNotice({
+              page: currentPage,
+              perPage: limit,
+              sizeField: 'limit',
+              total,
+              noun: 'candidates',
+            });
+    } else if (truncated) {
+      if (input.page === undefined && input.type === 'taxon') {
+        recovery =
+          'Narrow the text, add a taxon rank where applicable, or request page: 1 to browse further. Explicit taxon name pages use ascending taxon-ID order rather than relevance order.';
+      } else if (currentPage >= lastPage) {
+        recovery =
+          'The 10,000-candidate paging window is exhausted at this limit. Narrow the query text or add a taxon rank where applicable.';
+      } else {
+        recovery = `Request page ${currentPage + 1} with the same limit to continue${input.type === 'taxon' ? ' in ascending taxon-ID order' : ''}.`;
       }
-      return { found: true, candidates };
     }
+    if (notice || recovery) ctx.enrich.notice([notice, recovery].filter(Boolean).join(' '));
+    if (candidates.length > 0 || emptyPage) return { found: true, candidates };
 
     const guidance =
       input.type === 'any'

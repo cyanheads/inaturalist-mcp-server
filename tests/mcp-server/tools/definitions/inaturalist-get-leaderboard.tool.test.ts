@@ -91,12 +91,12 @@ describe('input validation', () => {
   it('keeps the default and accepts oversized per_page for clamping', () => {
     expect(inaturalistGetLeaderboard.input.parse({ kind: 'observers' }).per_page).toBe(25);
     expect(
-      inaturalistGetLeaderboard.input.safeParse({ kind: 'observers', per_page: 250 }).success,
+      inaturalistGetLeaderboard.input.safeParse({ kind: 'observers', per_page: 500 }).success,
     ).toBe(true);
     expect(
-      inaturalistGetLeaderboard.input.safeParse({ kind: 'observers', per_page: 251 }).success,
+      inaturalistGetLeaderboard.input.safeParse({ kind: 'observers', per_page: 501 }).success,
     ).toBe(true);
-    expect(250 * 2).toBe(LEADERBOARD_WINDOW);
+    expect(500).toBe(LEADERBOARD_WINDOW);
   });
 });
 
@@ -555,10 +555,10 @@ describe('notices across every accepted filter', () => {
         radius: 20041,
         user_id: 1,
         quality_grade: ['needs_id'],
-        per_page: 251,
+        per_page: 501,
       },
       0,
-      'per_page 251 was clamped to 250. radius 20041 was clamped to 20040. Nobody has made identifications matching those filters. Widen the area, or drop user_id or confirm the observer with inaturalist_resolve_name.',
+      'per_page 501 was clamped to 500. radius 20041 was clamped to 20040. Nobody has made identifications matching those filters. Widen the area, or drop user_id or confirm the observer with inaturalist_resolve_name.',
     ],
     [
       {

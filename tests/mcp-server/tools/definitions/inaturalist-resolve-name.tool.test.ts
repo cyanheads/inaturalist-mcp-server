@@ -57,6 +57,10 @@ describe('routing', () => {
       notice: expect.stringContaining('last page'),
     });
     expect(JSON.stringify(result.content)).toContain('last page');
+    expect(JSON.stringify(result.content)).toContain('at limit 2');
+    expect(result.structuredContent).toMatchObject({
+      notice: expect.stringContaining('at limit 2'),
+    });
   });
   it('routes type: taxon to autocompleteTaxa and reports the enrichment total', async () => {
     fake.autocompleteTaxa.mockResolvedValue({ total: 42, candidates: [resolvedCandidate()] });
@@ -125,16 +129,23 @@ describe('limit', () => {
       const candidates = found ? [resolvedCandidate()] : [];
       fake.autocompleteTaxa.mockResolvedValue({ total: candidates.length, candidates });
       fake.searchRecords.mockResolvedValue({ total: candidates.length, candidates });
-      for (const type of ['taxon', 'any'] as const) {
-        const result = await runToolContract(inaturalistResolveName, { q: 'x', type, limit: 31 });
+      for (const [type, cap] of [
+        ['taxon', 30],
+        ['any', 100],
+      ] as const) {
+        const result = await runToolContract(inaturalistResolveName, {
+          q: 'x',
+          type,
+          limit: cap + 1,
+        });
         expect(result.structuredContent).toMatchObject({
           found,
-          notice: 'limit 31 was clamped to 30.',
+          notice: `limit ${cap + 1} was clamped to ${cap}.`,
         });
         const text = (result.content ?? [])
           .map((block) => ('text' in block ? block.text : ''))
           .join('\n');
-        expect(text).toContain('limit 31 was clamped to 30.');
+        expect(text).toContain(`limit ${cap + 1} was clamped to ${cap}.`);
         if (!found)
           expect(text).toContain(type === 'taxon' ? 'No taxon matched' : 'Nothing matched');
       }
@@ -143,7 +154,7 @@ describe('limit', () => {
         expect.anything(),
       );
       expect(fake.searchRecords).toHaveBeenCalledWith(
-        { q: 'x', sources: undefined, limit: 30 },
+        { q: 'x', sources: undefined, limit: 100 },
         expect.anything(),
       );
     },
@@ -152,6 +163,59 @@ describe('limit', () => {
     return Array.from({ length: count }, (_, i) => resolvedCandidate({ id: i + 1 }));
   }
 
+  it.each(['place', 'project', 'user', 'any'] as const)(
+    'applies the %s ceiling on both search routes',
+    async (type) => {
+      fake.searchRecords.mockResolvedValue({ total: 10001, candidates: taxa(101) });
+      for (const page of [undefined, 100]) {
+        const result = await runToolContract(inaturalistResolveName, {
+          q: 'blue',
+          type,
+          limit: 501,
+          ...(page ? { page } : {}),
+        });
+        expect(result.structuredContent).toMatchObject({
+          cap: 100,
+          shown: 100,
+          truncated: true,
+          notice: expect.stringContaining('limit 501 was clamped to 100.'),
+        });
+        const text = JSON.stringify(result.content);
+        expect(text.match(/was clamped/g)).toHaveLength(1);
+        expect(text).toContain('id 100');
+        expect(text).not.toContain('id 101');
+        expect(text).not.toContain('page 101');
+        expect(text).toContain(page ? 'paging window is exhausted' : 'Request page 2');
+      }
+    },
+  );
+  it('uses a full 500-candidate explicit taxon page at the window edge', async () => {
+    fake.autocompleteTaxa.mockResolvedValue({ total: 10000, candidates: taxa(500) });
+    const result = await runToolContract(inaturalistResolveName, {
+      q: 'blue',
+      page: 20,
+      limit: 501,
+    });
+    expect(result.structuredContent).toMatchObject({
+      cap: 500,
+      shown: 500,
+      truncated: false,
+      notice: 'limit 501 was clamped to 500.',
+    });
+    expect(JSON.stringify(result.content)).toContain('id 500');
+    expect(JSON.stringify(result.content)).not.toContain('page 21');
+  });
+  it('keeps numeric taxon lookup a singleton even with excess autocomplete rows', async () => {
+    fake.autocompleteTaxa.mockResolvedValue({ total: 2, candidates: taxa(2) });
+    const result = await runToolContract(inaturalistResolveName, { q: '1', page: 1, limit: 501 });
+    expect(result.structuredContent).toMatchObject({
+      cap: 30,
+      shown: 1,
+      truncated: false,
+      notice: 'limit 501 was clamped to 30.',
+    });
+    expect(JSON.stringify(result.content)).not.toContain('id 2');
+  });
   it('slices taxon candidates to limit when upstream returns more, keeping the upstream total', async () => {
     fake.autocompleteTaxa.mockResolvedValue({ total: 198, candidates: taxa(4) });
 
@@ -423,8 +487,8 @@ describe('errors', () => {
       const result = await runToolContract(inaturalistResolveName, {
         q: 'monarch',
         type,
-        page: 334,
-        limit: 30,
+        page: 333,
+        limit: 31,
       });
       expect(result.isError).toBe(true);
       expect(result.structuredContent).toMatchObject({
@@ -526,6 +590,12 @@ describe('explicit continuation', () => {
         truncated: false,
       });
       expect(JSON.stringify(result.content)).toContain(page === 1 ? 'id 48662' : 'last page');
+      if (page === 2) {
+        expect(result.structuredContent).toMatchObject({
+          notice: expect.stringContaining('Numeric taxon IDs'),
+        });
+        expect(JSON.stringify(result.content)).not.toContain('per_page');
+      }
     }
     fake.autocompleteTaxa.mockResolvedValue({ total: 0, candidates: [] });
     const miss = await runToolContract(inaturalistResolveName, { q: 'missing', page: 1 });
@@ -553,12 +623,12 @@ describe('explicit continuation', () => {
     fake.autocompleteTaxa.mockResolvedValue({ total: 0, candidates: [] });
     const boundary = await runToolContract(inaturalistResolveName, {
       q: 'example',
-      page: 333,
-      limit: 31,
+      page: 20,
+      limit: 501,
     });
     expect(boundary.isError).toBeFalsy();
     expect(fake.autocompleteTaxa).toHaveBeenCalledWith(
-      { q: 'example', rank: undefined, page: 333, limit: 30 },
+      { q: 'example', rank: undefined, page: 20, limit: 500 },
       expect.anything(),
     );
   });

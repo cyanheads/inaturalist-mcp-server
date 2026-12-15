@@ -10,25 +10,9 @@
 import { type Mock, vi } from 'vitest';
 import type { INaturalistService } from '@/services/inaturalist/inaturalist-service.js';
 
-type FakeMethod =
-  | 'getControlledTerms'
-  | 'getControlledTermIndex'
-  | 'getObservedUsage'
-  | 'autocompleteTaxa'
-  | 'searchRecords'
-  | 'autocompletePlaces'
-  | 'nearbyPlaces'
-  | 'searchObservations'
-  | 'getObservations'
-  | 'getSpeciesCounts'
-  | 'getHistogram'
-  | 'getLeaderboard'
-  | 'getSimilarSpecies'
-  | 'getTaxon';
-
 /** One `vi.fn()` per public method `INaturalistService` exposes to tool handlers. */
 export type FakeINaturalistService = {
-  [K in FakeMethod]: Mock<INaturalistService[K]>;
+  [K in keyof INaturalistService]: Mock<INaturalistService[K]>;
 };
 
 export function createFakeService(): FakeINaturalistService {
@@ -46,8 +30,9 @@ export function createFakeService(): FakeINaturalistService {
     getHistogram: vi.fn(),
     getLeaderboard: vi.fn(),
     getSimilarSpecies: vi.fn(),
+    getTaxonLifecycle: vi.fn(async () => ({ is_active: true })),
     getTaxon: vi.fn(),
-  } as unknown as FakeINaturalistService;
+  };
 }
 
 /** Narrows the fake back to the real service type for handing to a handler. */

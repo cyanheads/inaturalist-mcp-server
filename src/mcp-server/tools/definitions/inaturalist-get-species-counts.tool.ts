@@ -33,6 +33,7 @@ import {
   wideningGuidance,
 } from '@/mcp-server/tools/observation-filters.js';
 import { inlineText, PhotoSchema, renderPhoto } from '@/mcp-server/tools/observation-record.js';
+import { taxonStatusNotice } from '@/mcp-server/tools/taxon-status-notice.js';
 import {
   getINaturalistService,
   type QueryParams,
@@ -67,7 +68,7 @@ const SpeciesSchema = z
 
 export const inaturalistGetSpeciesCounts = tool('inaturalist_get_species_counts', {
   description:
-    'Rank leaf taxa recorded in an area and period, most-observed first. Includes hybrids and coarser identifications; subspecies roll up to their species. An area is given in exactly one form: place_id, the lat/lng/radius triple in kilometres, or a four-corner bounding box. Narrow to a clade by passing taxon_id, e.g. the birds of a park, or to one observer or one project by user_id, user_login, or project_id. Defaults to research-grade, wild-only records and echoes those defaults back. For the most active people rather than the most recorded taxa, use inaturalist_get_leaderboard.',
+    'Rank leaf taxa recorded in an area and period, most-observed first. Includes hybrids and coarser identifications; subspecies roll up to their species. An area is given in exactly one form: place_id, the lat/lng/radius triple in kilometres, or a four-corner bounding box. Narrow to a clade by passing taxon_id, e.g. the birds of a park, or to one observer or one project by user_id, user_login, or project_id. Use ident_taxon_id to require every listed taxon among current, non-hidden identifications before ranking. Leaf counts need not sum to the observation total. Both values of expected_nearby exclude unscored observations. Omit it to include them. Defaults to research-grade, wild-only records and echoes those defaults back. For the most active people rather than the most recorded taxa, use inaturalist_get_leaderboard.',
   annotations: { readOnlyHint: true, openWorldHint: true },
 
   input: z.object({
@@ -124,14 +125,12 @@ export const inaturalistGetSpeciesCounts = tool('inaturalist_get_species_counts'
       .number()
       .optional()
       .describe(
-        'Observation count of the last taxon shown. The ranking is descending, so no taxon left off this page exceeds it.',
+        'Observation count of the last taxon shown. The ranking is descending, so no taxon on later pages exceeds it.',
       ),
     notice: z
       .string()
       .optional()
-      .describe(
-        'Guidance when nothing matched, when the page is past the last one holding taxa, or how to reach the taxa beyond this page.',
-      ),
+      .describe('Taxon status, empty-result guidance and how to reach taxa beyond this page.'),
   },
 
   enrichmentTrailer: {
@@ -266,6 +265,8 @@ export const inaturalistGetSpeciesCounts = tool('inaturalist_get_species_counts'
       native: input.native,
       threatened: input.threatened,
       endemic: input.endemic,
+      ident_taxon_id_exclusive: input.ident_taxon_id,
+      expected_nearby: input.expected_nearby,
       csi: input.csi,
       month: input.month,
       taxon_id: input.taxon_id,
@@ -289,6 +290,7 @@ export const inaturalistGetSpeciesCounts = tool('inaturalist_get_species_counts'
       emptyFilterNotice(input),
       annotationFilterNotice(input),
       captiveCohortNotice(input),
+      await taxonStatusNotice(input.taxon_id, ctx),
     ]
       .filter(Boolean)
       .join(' ');
@@ -322,8 +324,7 @@ export const inaturalistGetSpeciesCounts = tool('inaturalist_get_species_counts'
     }
 
     if (species.length >= input.per_page && input.page * input.per_page < total) {
-      // The ranking is descending, so the last count shown bounds every taxon
-      // this page left off.
+      // The last count on a descending page bounds subsequent pages only.
       const ceiling = species.at(-1)?.observation_count;
       ctx.enrich.truncated({
         shown: species.length,
@@ -331,7 +332,9 @@ export const inaturalistGetSpeciesCounts = tool('inaturalist_get_species_counts'
         ...(ceiling === undefined ? {} : { ceiling }),
         guidance: [
           leadNotices,
-          `${total} taxa match. Raise page to walk further down the ranking, or raise per_page (max ${LIMIT_CAPS.speciesCounts}).`,
+          input.per_page === LIMIT_CAPS.speciesCounts
+            ? `${total} taxa match. Raise page to walk further down the ranking.`
+            : `${total} taxa match. Raise page to walk further down the ranking, or raise per_page (max ${LIMIT_CAPS.speciesCounts}).`,
         ]
           .filter(Boolean)
           .join(' '),

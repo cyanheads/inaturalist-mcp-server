@@ -7,6 +7,7 @@
 import { tool, z } from '@cyanheads/mcp-ts-core';
 import { JsonRpcErrorCode } from '@cyanheads/mcp-ts-core/errors';
 import { inlineText } from '@/mcp-server/tools/observation-record.js';
+import { taxonStatusNotice } from '@/mcp-server/tools/taxon-status-notice.js';
 import { getINaturalistService } from '@/services/inaturalist/inaturalist-service.js';
 import { STATIC_VOCABULARIES } from '@/services/inaturalist/vocabularies.js';
 
@@ -112,7 +113,7 @@ export const inaturalistListReference = tool('inaturalist_list_reference', {
     notice: z
       .string()
       .optional()
-      .describe('Guidance when the requested taxon has no recorded annotations yet.'),
+      .describe('Taxon status and guidance when the requested taxon has no recorded annotations.'),
   },
 
   errors: [
@@ -177,11 +178,15 @@ export const inaturalistListReference = tool('inaturalist_list_reference', {
     }
 
     const observedUsage = await service.getObservedUsage(input.taxon_id, ctx);
-    if (observedUsage.length === 0) {
-      ctx.enrich.notice(
-        'No annotations have been recorded for this taxon yet; the full vocabulary above still applies.',
-      );
-    }
+    const notice = [
+      await taxonStatusNotice(input.taxon_id, ctx),
+      observedUsage.length === 0
+        ? 'No annotations have been recorded for this taxon yet; the full vocabulary above still applies.'
+        : undefined,
+    ]
+      .filter(Boolean)
+      .join(' ');
+    if (notice) ctx.enrich.notice(notice);
     return {
       topic: input.topic,
       source: 'upstream' as const,

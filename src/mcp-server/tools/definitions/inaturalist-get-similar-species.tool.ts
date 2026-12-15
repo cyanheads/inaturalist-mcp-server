@@ -21,6 +21,7 @@ import {
   resolveDateRange,
 } from '@/mcp-server/tools/observation-filters.js';
 import { inlineText, PhotoSchema, renderPhoto } from '@/mcp-server/tools/observation-record.js';
+import { taxonStatusNotice } from '@/mcp-server/tools/taxon-status-notice.js';
 import {
   getINaturalistService,
   type QueryParams,
@@ -53,7 +54,7 @@ const SimilarSpeciesSchema = z
 
 export const inaturalistGetSimilarSpecies = tool('inaturalist_get_similar_species', {
   description:
-    'List related taxa ranked by observations carrying current identifications of both taxa. This is co-identification evidence, not a directional correction count or an exhaustive list of visually similar organisms. Scope it to an area in exactly one form (place_id, the lat/lng/radius triple in kilometres, or a four-corner bounding box), or leave the area off for global results. The taxon must be a genus or finer (genus, species, or below). Resolve the organism name to a taxon id with inaturalist_resolve_name first.',
+    'List related taxa ranked by observations carrying current, non-hidden identifications of both taxa. Shared identifications establish neither a correction nor its direction. The list of visually similar organisms is not exhaustive. Scope it to an area in exactly one form (place_id, the lat/lng/radius triple in kilometres, or a four-corner bounding box), or leave the area off for global results. The taxon must be a genus or finer (genus, species, or below). Resolve the organism name to a taxon id with inaturalist_resolve_name first. To inspect a pair, pass both ids in ident_taxon_id to inaturalist_search_observations with the same area, dates, quality_grade and captive setting, then read the threads with inaturalist_get_observation.',
   annotations: { readOnlyHint: true, openWorldHint: true },
 
   input: z.object({
@@ -103,7 +104,9 @@ export const inaturalistGetSimilarSpecies = tool('inaturalist_get_similar_specie
     notice: z
       .string()
       .optional()
-      .describe('Guidance when no look-alikes are recorded, or when the limit cut the set.'),
+      .describe(
+        'Taxon status and guidance when no look-alikes are recorded or the limit cut the set.',
+      ),
   },
 
   errors: [
@@ -177,9 +180,6 @@ export const inaturalistGetSimilarSpecies = tool('inaturalist_get_similar_specie
       ctx,
       'inaturalist_get_similar_species',
     );
-    const leadNotices = [limitNotice, radiusNotice, captiveCohortNotice(input)]
-      .filter(Boolean)
-      .join(' ');
 
     const dates = resolveDateRange(input);
     if (!dates.ok) {
@@ -200,6 +200,14 @@ export const inaturalistGetSimilarSpecies = tool('inaturalist_get_similar_specie
     });
 
     const { similar } = await getINaturalistService().getSimilarSpecies(params, ctx);
+    const leadNotices = [
+      limitNotice,
+      radiusNotice,
+      captiveCohortNotice(input),
+      await taxonStatusNotice(input.taxon_id, ctx),
+    ]
+      .filter(Boolean)
+      .join(' ');
     const shown = similar.slice(0, input.limit);
     ctx.enrich.total(similar.length);
     // The baseline disclosure rides every path — the enrichment block declares

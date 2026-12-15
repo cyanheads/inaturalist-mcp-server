@@ -72,12 +72,10 @@ export const RESULT_WINDOW = 10_000;
 export const UPSTREAM_INT_MAX = 2_147_483_647;
 
 /**
- * The addressable window on `/observations/observers` and
- * `/observations/identifiers` — far tighter than the 10,000 above, and unsignalled:
- * past it both endpoints answer 200 with an empty result set, which is
- * indistinguishable from a genuine zero-hit.
+ * Both leaderboards aggregate only the top 500. Upstream may return a partial
+ * page across that boundary and no rows for offsets at or beyond it.
  */
-export const LEADERBOARD_WINDOW = 500;
+export const LEADERBOARD_WINDOW = LIMIT_CAPS.leaderboard;
 
 /**
  * The three mutually exclusive ways to name an area. Supplied partially or in
@@ -177,6 +175,7 @@ export function emptyFilterNotice(input: object): string | undefined {
         [
           'license',
           'photo_license',
+          'ident_taxon_id',
           'csi',
           'term_id',
           'term_value_id',
@@ -302,8 +301,20 @@ export const userActivityInputShape = {
   ),
 };
 
-/** Establishment, conservation and rank-level filters supported by search and taxon counts. */
+/** Taxon and identification filters shared by observation search and species counts. */
 export const taxonStatusInputShape = {
+  ident_taxon_id: z
+    .array(z.number().int().min(1))
+    .optional()
+    .describe(
+      'Match every listed taxon across current, non-hidden identifications. Withdrawn identifications are excluded. A single identification can match several ids through its ancestors. taxon_id filters the assigned taxon separately. ident_user_id can match a different identification. An unknown id can yield no results.',
+    ),
+  expected_nearby: z
+    .boolean()
+    .optional()
+    .describe(
+      'Filter by the observation’s indexed geomodel score at its location. True selects geo_score >= 1, false selects geo_score < 1. Omit to include unscored observations. A low score alone establishes neither rarity nor misidentification.',
+    ),
   hrank: blankAsUnset(z.enum(RANKS).optional()).describe(
     'Highest (coarsest) identification rank level to accept. Must be at or above lrank.',
   ),
@@ -344,6 +355,8 @@ export const monthInputShape = {
 
 /** Optional narrowing filters whose supplied values can explain a zero-hit query. */
 export type OptionalNarrowingFilters = {
+  ident_taxon_id?: readonly number[] | undefined;
+  expected_nearby?: boolean | undefined;
   introduced?: boolean | undefined;
   native?: boolean | undefined;
   threatened?: boolean | undefined;
@@ -370,6 +383,8 @@ export type OptionalNarrowingFilters = {
 
 /** The drop list, in the order its entries are named. `search_on` rides the `q` entry. */
 const DROPPABLE_FILTERS = [
+  'ident_taxon_id',
+  'expected_nearby',
   'introduced',
   'native',
   'threatened',
@@ -614,13 +629,14 @@ export function resolveObserver(input: {
 export function emptyPageNotice(args: {
   page: number;
   perPage: number;
+  sizeField?: 'per_page' | 'limit';
   total: number;
   noun: string;
 }): string {
   const { page, perPage, total, noun } = args;
   const last = Math.ceil(total / perPage);
   if (page > last) {
-    return `Page ${page} is past the end: ${total} ${noun} match, so the last page holding results at per_page ${perPage} is ${last}. Request page ${last} or lower — the filters are not what emptied this page.`;
+    return `Page ${page} is past the end: ${total} ${noun} match, so the last page holding results at ${args.sizeField ?? 'per_page'} ${perPage} is ${last}. Request page ${last} or lower — the filters are not what emptied this page.`;
   }
   return `Page ${page} came back empty although ${total} ${noun} match — upstream’s count runs ahead of the rows it serves. Request an earlier page; the filters are not what emptied this page.`;
 }
@@ -692,11 +708,7 @@ export function optionsSentence(options: readonly string[]): string | undefined 
   return `${text.charAt(0).toUpperCase()}${text.slice(1)}.`;
 }
 
-/**
- * True when a page request would reach past an addressable window. `/observations`
- * answers HTTP 403 past 10,000; the leaderboard endpoints instead return an
- * empty page past 500, which is indistinguishable from a genuine zero-hit.
- */
+/** Require the entire requested page to fit the route's addressable window. */
 export function exceedsWindow(page: number, perPage: number, window: number): boolean {
   return page * perPage > window;
 }

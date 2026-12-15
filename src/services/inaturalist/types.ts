@@ -540,8 +540,4 @@ export type ResolvedCandidate = {
 
 /** Which embedded arrays a caller asked an observation projection to carry. */
 export type ObservationExpansion =
-  | 'photos'
-  | 'annotations'
-  | 'sounds'
-  | 'identifications'
-  | 'comments';
+  'photos' | 'annotations' | 'sounds' | 'identifications' | 'comments';

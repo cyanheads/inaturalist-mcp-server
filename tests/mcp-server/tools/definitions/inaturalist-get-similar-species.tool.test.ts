@@ -209,6 +209,13 @@ describe('upstream 422 mapping on the wire', () => {
 });
 
 describe('zero-hit and limit-truncation enrichment', () => {
+  it('points from a co-identification pair to the matching observations and threads', () => {
+    const { description } = inaturalistGetSimilarSpecies;
+    expect(description).toContain('inaturalist_search_observations');
+    expect(description).toContain('ident_taxon_id');
+    expect(description).toContain('inaturalist_get_observation');
+  });
+
   it('discloses the upstream ceiling and renders co-identifications rather than corrections', async () => {
     fake.getSimilarSpecies.mockResolvedValue({ total: 24, similar: candidates(24) });
     const result = await runToolContract(inaturalistGetSimilarSpecies, {

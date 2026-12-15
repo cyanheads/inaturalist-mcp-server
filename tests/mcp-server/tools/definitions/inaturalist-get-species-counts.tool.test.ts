@@ -47,6 +47,56 @@ function species(count: number) {
 }
 
 describe('input validation', () => {
+  it('uses the clamped offset beyond 10,000 and stops at an exactly full final page', async () => {
+    const http = createFetchMock([
+      {
+        match: () => true,
+        respond: () =>
+          Response.json({
+            total_results: 10500,
+            results: Array.from({ length: 500 }, (_, i) => ({
+              count: 501 - i,
+              taxon: { id: i + 1, name: 'Example' },
+            })),
+          }),
+      },
+    ]);
+    vi.mocked(getINaturalistService).mockReturnValue(
+      new INaturalistService({
+        userAgent: 'inaturalist-mcp-server/test',
+        minRequestIntervalMs: 0,
+        maxConcurrentRequests: 4,
+        dailyRequestBudget: 1000,
+      }),
+    );
+    http.install();
+    try {
+      const result = await runToolContract(inaturalistGetSpeciesCounts, {
+        page: 21,
+        per_page: 501,
+        ident_taxon_id: [3],
+        expected_nearby: false,
+      });
+      const query = new URL(http.calls[0]!.request.url).searchParams;
+      expect(query.get('ident_taxon_id_exclusive')).toBe('3');
+      expect(query.get('expected_nearby')).toBe('false');
+      expect(http.calls[0]?.request.url).toContain('page=21&per_page=500');
+      expect(result.structuredContent).toMatchObject({
+        shown: 500,
+        cap: 500,
+        truncated: false,
+        notice: 'per_page 501 was clamped to 500.',
+      });
+      const rows = inaturalistGetSpeciesCounts.output.parse(result.structuredContent).species;
+      expect(rows[0]?.position).toBe(10001);
+      expect(rows.at(-1)?.position).toBe(10500);
+      const text = JSON.stringify(result.content);
+      expect(text).toContain('10500. **');
+      expect(text).not.toContain('Raise page');
+    } finally {
+      http.restore();
+    }
+  });
   it('forwards establishment, conservation, exact rank, rank band and month through the real service', async () => {
     const http = createFetchMock([
       {
@@ -147,8 +197,8 @@ describe('input validation', () => {
 
   it('keeps the default and accepts oversized per_page for clamping', () => {
     expect(inaturalistGetSpeciesCounts.input.parse({}).per_page).toBe(25);
-    expect(inaturalistGetSpeciesCounts.input.safeParse({ per_page: 50 }).success).toBe(true);
-    expect(inaturalistGetSpeciesCounts.input.safeParse({ per_page: 51 }).success).toBe(true);
+    expect(inaturalistGetSpeciesCounts.input.safeParse({ per_page: 500 }).success).toBe(true);
+    expect(inaturalistGetSpeciesCounts.input.safeParse({ per_page: 501 }).success).toBe(true);
   });
 });
 
@@ -450,10 +500,10 @@ describe('captive cohort disclosure', () => {
     const result = await runToolContract(inaturalistGetSpeciesCounts, {
       captive: true,
       quality_grade: ['research', 'needs_id'],
-      per_page: 51,
+      per_page: 501,
     });
     expect((result.structuredContent as { notice?: string }).notice).toBe(
-      `per_page 51 was clamped to 50. ${COHORT} No taxa recorded for those filters.`,
+      `per_page 501 was clamped to 500. ${COHORT} No taxa recorded for those filters.`,
     );
   });
 
@@ -462,10 +512,10 @@ describe('captive cohort disclosure', () => {
     const result = await runToolContract(inaturalistGetSpeciesCounts, {
       captive: true,
       quality_grade: ['research', 'needs_id'],
-      per_page: 51,
+      per_page: 501,
       csi: [],
     });
-    const notice = `per_page 51 was clamped to 50. csi was empty and ignored; omit empty filters to search without those restrictions. ${COHORT} No taxa recorded for those filters.`;
+    const notice = `per_page 501 was clamped to 500. csi was empty and ignored; omit empty filters to search without those restrictions. ${COHORT} No taxa recorded for those filters.`;
     expect((result.structuredContent as { notice?: string }).notice).toBe(notice);
     const text = (result.content ?? [])
       .map((block) => ('text' in block ? block.text : ''))
@@ -478,7 +528,7 @@ describe('captive cohort disclosure', () => {
     const truncated = await runToolContract(inaturalistGetSpeciesCounts, { captive: true });
     expect(truncated.structuredContent).toMatchObject({
       truncated: true,
-      notice: `${COHORT} 100 taxa match. Raise page to walk further down the ranking, or raise per_page (max 50).`,
+      notice: `${COHORT} 100 taxa match. Raise page to walk further down the ranking, or raise per_page (max 500).`,
     });
 
     fake.getSpeciesCounts.mockResolvedValue({ total: 3, species: species(3) });
@@ -514,6 +564,8 @@ describe('a page past the end of the ranking', () => {
       place_id: 1,
       per_page: 50,
       page: 2000,
+      ident_taxon_id: [5097],
+      expected_nearby: true,
     });
 
     expect(result.isError).toBeFalsy();

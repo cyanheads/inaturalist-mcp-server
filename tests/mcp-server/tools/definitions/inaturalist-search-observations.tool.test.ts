@@ -70,9 +70,8 @@ const WILD_HINT =
   'Only wild records were searched. To search captive/cultivated-only records, use captive: true with "casual" in quality_grade in a separate call.';
 const CAPTIVE_COHORT =
   'Captive and cultivated records are graded casual, so captive: true without "casual" in quality_grade matches only records whose grade disagrees with their captive flag. Add "casual" to quality_grade for captive or cultivated records.';
-const SUCCESSOR_POINTER =
-  'Check taxon_id with inaturalist_get_taxon: an inactive taxon lists its successors.';
-const TAXON_FRAGMENTS = `No sightings of that taxon match the other filters. Confirm taxon_id with inaturalist_resolve_name, or drop it. ${SUCCESSOR_POINTER}`;
+const TAXON_FRAGMENTS =
+  'No sightings of that taxon match the other filters. Confirm taxon_id with inaturalist_resolve_name, or drop it.';
 const PLACE_FRAGMENT =
   'No sightings in that place match the other filters. Confirm place_id with inaturalist_find_places, or drop it.';
 
@@ -233,7 +232,7 @@ describe('input validation', () => {
     expect(text).not.toContain('drop created_d1');
   });
 
-  it('retrieves a deferred oversized record whole by id with the same expansions', async () => {
+  it('returns an oversized record whole on search and by id with the same expansions', async () => {
     const locality = '🌿'.repeat(20_000);
     const record = projectedObservation({
       id: 3,
@@ -246,10 +245,14 @@ describe('input validation', () => {
       include: ['photos', 'sounds'],
     });
     expect(search.structuredContent).toMatchObject({
-      observations: [],
-      deferred: [{ observation_id: 3 }],
+      observations: [record],
       has_more: false,
+      truncated: false,
     });
+    const searchText = search.content.map((block) => ('text' in block ? block.text : '')).join('');
+    expect(searchText).toContain(locality);
+    expect(searchText).toContain('second photo');
+    expect(searchText).toContain('second sound');
     fake.getObservations.mockResolvedValue({ observations: [record], unresolved: [] });
     const detail = await runToolContract(inaturalistGetObservation, {
       observation_id: [3],
@@ -272,56 +275,53 @@ describe('input validation', () => {
     expect(fake.searchObservations).toHaveBeenCalledTimes(1);
     expect(fake.getObservations).toHaveBeenCalledTimes(1);
   });
-  // The fixture record's one GBIF outlink costs 148 serialized bytes across both surfaces.
-  it.each([
-    [21_745, 1],
-    [21_746, 0],
-  ])('keeps complete records at the measured reserve boundary (%s)', async (length, shown) => {
-    fake.searchObservations.mockResolvedValue({
-      total: 1,
-      observations: [projectedObservation({ place_guess: 'x'.repeat(length) })],
-    });
-    const result = await runToolContract(inaturalistSearchObservations, {});
-    expect(result.isError).toBeFalsy();
-    expect(result.structuredContent).toMatchObject({
-      shown,
-      has_more: false,
-      deferred: shown === 1 ? [] : [{ observation_id: 401617560 }],
-    });
-    expect(Buffer.byteLength(JSON.stringify(result))).toBeLessThanOrEqual(50_000);
-    const text = result.content.map((block) => ('text' in block ? block.text : '')).join('');
-    if (shown === 1) expect(text).toContain('x'.repeat(21_745));
-    else expect(text).toContain('inaturalist_get_observation');
-  });
+  it.each([21_745, 21_746, 50_001])(
+    'returns complete locality strings of length %s',
+    async (length) => {
+      fake.searchObservations.mockResolvedValue({
+        total: 1,
+        observations: [projectedObservation({ place_guess: 'x'.repeat(length) })],
+      });
+      const result = await runToolContract(inaturalistSearchObservations, {});
+      expect(result.isError).toBeFalsy();
+      expect(result.structuredContent).toMatchObject({
+        shown: 1,
+        has_more: false,
+        observations: [{ place_guess: 'x'.repeat(length) }],
+      });
+      expect(result.structuredContent).not.toHaveProperty('deferred');
+      expect(JSON.stringify(result.content)).toContain('x'.repeat(length));
+    },
+  );
 
-  it('composes clamp, ignored-filter, pagination and deferred guidance once', async () => {
-    // This record shape, timestamps and one GBIF outlink included, measures a 21-record boundary.
-    const records = observations(25).map((record) => ({
-      ...record,
-      observer: 'ab',
-      photo: projectedPhoto({ attribution: 'credit' }),
-    }));
-    fake.searchObservations.mockResolvedValue({ total: 100, observations: records });
+  it('composes clamp, ignored-filter and pagination guidance once', async () => {
+    const records = observations(200)
+      .reverse()
+      .map((record) => ({
+        ...record,
+        observer: 'ab',
+        photo: projectedPhoto({ attribution: 'credit' }),
+      }));
+    fake.searchObservations.mockResolvedValue({ total: 201, observations: records });
     const result = await runToolContract(inaturalistSearchObservations, {
-      per_page: 26,
+      per_page: 201,
       order_by: 'id',
       license: [],
       include: Array(10_000).fill('photos'),
     });
     expect(result.isError).toBeFalsy();
     expect(result.structuredContent).toMatchObject({
-      cap: 25,
-      shown: 21,
+      cap: 200,
+      shown: 200,
+      truncated: true,
       has_more: true,
-      next_cursor: '25',
-      deferred: [22, 23, 24, 25].map((observation_id) => ({ observation_id })),
+      next_cursor: '1',
     });
     const notice = z.object({ notice: z.string() }).parse(result.structuredContent).notice;
     for (const fragment of [
-      'per_page 26 was clamped to 25.',
+      'per_page 201 was clamped to 200.',
       'license was empty and ignored',
-      'Pass cursor "25"',
-      'Some fetched records were deferred',
+      'Pass cursor "1"',
     ]) {
       expect(notice).toContain(fragment);
       expect(notice.indexOf(fragment)).toBe(notice.lastIndexOf(fragment));
@@ -329,9 +329,9 @@ describe('input validation', () => {
         fragment,
       );
     }
-    expect(Buffer.byteLength(JSON.stringify(result))).toBeLessThanOrEqual(50_000);
+    expect(fake.searchObservations.mock.calls[0]?.[0]).toMatchObject({ per_page: 200 });
   });
-  it('defers an oversized first record and every later record on a final page', async () => {
+  it('keeps an oversized first record and every later record on a final page', async () => {
     const records = [
       projectedObservation({ id: 3, place_guess: '🌿'.repeat(20_000) }),
       projectedObservation({ id: 2 }),
@@ -340,23 +340,21 @@ describe('input validation', () => {
     const result = await runToolContract(inaturalistSearchObservations, { per_page: 25 });
     expect(result.isError).toBeFalsy();
     expect(result.structuredContent).toMatchObject({
-      observations: [],
-      deferred: [{ observation_id: 3 }, { observation_id: 2 }],
+      observations: records,
       has_more: false,
-      truncated: true,
-      shown: 0,
+      truncated: false,
+      shown: 2,
       cap: 25,
     });
-    expect(Buffer.byteLength(JSON.stringify(result))).toBeLessThanOrEqual(50_000);
     const text = JSON.stringify(result.content);
-    expect(text).toContain('observation_id');
-    expect(text).toContain('inaturalist_get_observation');
-    expect(text).toContain('even when has_more is false');
+    expect(text).toContain('🌿'.repeat(20_000));
+    expect(text).toContain('**returned:** 2');
+    expect(text).not.toContain('deferred');
     expect(fake.searchObservations).toHaveBeenCalledTimes(1);
   });
 
-  it('preserves nested expansion entries whole in every retained record', async () => {
-    const records = observations(25).map((record) => ({
+  it('preserves all nested expansions on 200 records on an exactly full final page', async () => {
+    const records = observations(200).map((record) => ({
       ...record,
       photos: Array.from({ length: 3 }, (_, i) =>
         projectedPhoto({ attribution: `photo ${i} 🌿"\\`.repeat(30) }),
@@ -368,27 +366,32 @@ describe('input validation', () => {
         projectedAnnotation({ by: `observer-${i}`, value: `value-${i}` }),
       ),
     }));
-    fake.searchObservations.mockResolvedValue({ total: 25, observations: records });
+    fake.searchObservations.mockResolvedValue({ total: 200, observations: records });
     const result = await runToolContract(inaturalistSearchObservations, {
-      per_page: 25,
+      per_page: 200,
       include: ['photos', 'sounds', 'annotations'],
     });
     expect(result.isError).toBeFalsy();
     const output = inaturalistSearchObservations.output.parse(result.structuredContent);
-    expect(output.observations.length).toBeGreaterThan(0);
-    expect(output.observations.length).toBeLessThan(25);
-    expect(output.observations).toEqual(records.slice(0, output.observations.length));
-    expect(output.deferred).toEqual(
-      records.slice(output.observations.length).map(({ id }) => ({ observation_id: id })),
-    );
+    expect(output.observations).toEqual(records);
+    expect(result.structuredContent).toMatchObject({
+      shown: 200,
+      cap: 200,
+      truncated: false,
+      has_more: false,
+    });
+    expect(output.next_cursor).toBeUndefined();
+    expect(result.structuredContent).not.toHaveProperty('deferred');
     const text = JSON.stringify(result.content);
     expect(text).toContain('Photo 3');
     expect(text).toContain('sound 2');
     expect(text).toContain('value-2');
-    expect(Buffer.byteLength(JSON.stringify(result))).toBeLessThanOrEqual(50_000);
+    expect(text.match(/Photo 3/g)).toHaveLength(200);
+    expect(text.match(/value-2/g)).toHaveLength(200);
+    expect(text).not.toContain('deferred');
   });
 
-  it('continues from the full fetched page across deferred cursor hops and ends on the full final page', async () => {
+  it('continues across oversized cursor hops and ends on the full final page', async () => {
     const seen: number[] = [];
     for (const [hop, ids] of [
       [0, [6, 5]],
@@ -405,13 +408,10 @@ describe('input validation', () => {
       });
       expect(result.isError).toBeFalsy();
       const output = inaturalistSearchObservations.output.parse(result.structuredContent);
-      seen.push(
-        ...output.observations.map(({ id }) => id),
-        ...output.deferred.map(({ observation_id }) => observation_id),
-      );
-      expect(output.observations).toEqual([]);
+      seen.push(...output.observations.map(({ id }) => id));
+      expect(output.observations).toEqual(records);
       const text = result.content.map((block) => ('text' in block ? block.text : '')).join('');
-      // Every record is deferred, so continuation can only come from the full upstream page.
+      expect(text).toContain('🌿'.repeat(20_000));
       if (hop < 2) {
         expect(output.next_cursor).toBe(String(ids[1]));
         expect(output.has_more).toBe(true);
@@ -420,7 +420,7 @@ describe('input validation', () => {
         expect(output.next_cursor).toBeUndefined();
         expect(output.has_more).toBe(false);
         expect(text).not.toContain('Pass cursor');
-        expect(text).toContain('Deferred records remain available even when has_more is false.');
+        expect(text).toContain('**has_more:** false');
       }
     }
     expect(seen).toEqual([6, 5, 4, 3, 2, 1]);
@@ -431,7 +431,7 @@ describe('input validation', () => {
     ]);
   });
 
-  it('bounds enrichment and trailer reserve across all composed notice branches', async () => {
+  it('retains complete records and composed guidance on both surfaces', async () => {
     const common = {
       per_page: Number.MAX_SAFE_INTEGER,
       license: [],
@@ -459,34 +459,32 @@ describe('input validation', () => {
         records: [],
       },
       {
-        args: { ...common, page: 400, order_by: 'observed_on' as const, term_id: [] },
+        args: { ...common, page: 50, order_by: 'observed_on' as const, term_id: [] },
         total: Number.MAX_VALUE,
-        records: observations(25),
+        records: observations(200),
       },
       {
         args: { ...common, cursor: '999999999', term_id: [] },
         total: Number.MAX_VALUE,
-        records: observations(25),
+        records: observations(200),
       },
-      { args: { ...common, page: 400, term_id: [] }, total: 93, records: [] },
+      { args: { ...common, page: 50, term_id: [] }, total: 93, records: [] },
     ];
     for (const { args, total, records } of cases) {
       fake.searchObservations.mockResolvedValueOnce({ total, observations: records });
       const result = await runToolContract(inaturalistSearchObservations, args);
       expect(result.isError).toBeFalsy();
       const output = inaturalistSearchObservations.output.parse(result.structuredContent);
-      const domainBytes = Buffer.byteLength(
-        JSON.stringify({
-          content: inaturalistSearchObservations.format?.(output),
-          structuredContent: output,
-        }),
-      );
-      expect(Buffer.byteLength(JSON.stringify(result)) - domainBytes).toBeLessThan(4_096);
-      expect(Buffer.byteLength(JSON.stringify(result))).toBeLessThanOrEqual(50_000);
-      expect(JSON.stringify(result.content)).toContain('was clamped to 25');
+      expect(output.observations).toEqual(records);
+      expect(result.structuredContent).toMatchObject({
+        shown: records.length,
+        cap: 200,
+        notice: expect.stringContaining('was clamped to 200'),
+      });
+      expect(JSON.stringify(result.content)).toContain('was clamped to 200');
     }
   });
-  it('keeps whole-record search replies within the byte budget and discloses deferred ids', async () => {
+  it('keeps all records with escape-heavy localities and continues from the last id', async () => {
     const records = observations(25).map((record) => ({
       ...record,
       place_guess: '🌿"\\\n'.repeat(300),
@@ -497,17 +495,10 @@ describe('input validation', () => {
       order_by: 'id',
     });
     expect(result.isError).toBeFalsy();
-    expect(Buffer.byteLength(JSON.stringify(result))).toBeLessThanOrEqual(50_000);
     const output = inaturalistSearchObservations.output.parse(result.structuredContent);
-    expect(output.observations.length).toBeGreaterThan(0);
-    expect(output.observations.length).toBeLessThan(25);
-    expect(output.observations).toEqual(records.slice(0, output.observations.length));
-    expect(output).toMatchObject({
-      deferred: records.slice(output.observations.length).map(({ id }) => ({ observation_id: id })),
-      next_cursor: '25',
-      has_more: true,
-    });
-    expect(JSON.stringify(result.content)).toContain('inaturalist_get_observation');
+    expect(output.observations).toEqual(records);
+    expect(output).toMatchObject({ next_cursor: '25', has_more: true });
+    expect(JSON.stringify(result.content)).toContain('**next_cursor:** 25');
     expect(fake.searchObservations).toHaveBeenCalledTimes(1);
   });
 
@@ -523,26 +514,57 @@ describe('input validation', () => {
       'casual',
       'research',
     ]);
-    expect(Buffer.byteLength(JSON.stringify(result))).toBeLessThanOrEqual(50_000);
+    expect(JSON.stringify(result.content)).toContain('quality_grade casual, research');
   });
 
+  it.each([
+    [400, 26],
+    [51, 200],
+    [51, 201],
+  ])('rejects page %i × %i before I/O', async (page, per_page) => {
+    const result = await runToolContract(inaturalistSearchObservations, { page, per_page });
+    expect(result.structuredContent).toMatchObject({
+      error: {
+        data: {
+          reason: 'result_window_exceeded',
+          recovery: { hint: expect.stringContaining('next_cursor') },
+        },
+      },
+    });
+    expect(JSON.stringify(result.content)).toContain('next_cursor');
+    expect(fake.searchObservations).not.toHaveBeenCalled();
+  });
+  it('does not advertise an unreachable successor for a non-divisor', async () => {
+    fake.searchObservations.mockResolvedValue({ total: 10_000, observations: observations(199) });
+    const result = await runToolContract(inaturalistSearchObservations, {
+      page: 50,
+      per_page: 199,
+    });
+    expect(result.structuredContent).toMatchObject({
+      has_more: true,
+      notice: expect.stringContaining('next_cursor'),
+    });
+    const text = JSON.stringify(result.content);
+    expect(text).not.toContain('Raise page');
+    expect(text).not.toContain('ends at the 10,000');
+    expect(text).toContain('next_cursor');
+  });
   it('clamps search before its page-window check and composes the notice', async () => {
     fake.searchObservations.mockResolvedValue({ total: 50_000, observations: [] });
     const result = await runToolContract(inaturalistSearchObservations, {
-      per_page: 26,
-      page: 400,
+      per_page: 201,
+      page: 50,
       license: [],
     });
     expect(result.isError).toBeFalsy();
-    expect(fake.searchObservations.mock.calls[0]?.[0]).toMatchObject({ per_page: 25, page: 400 });
+    expect(fake.searchObservations.mock.calls[0]?.[0]).toMatchObject({ per_page: 200, page: 50 });
     expect(result.structuredContent).toMatchObject({
-      cap: 25,
-      deferred: [],
-      notice: expect.stringContaining('per_page 26 was clamped to 25'),
+      cap: 200,
+      notice: expect.stringContaining('per_page 201 was clamped to 200'),
     });
     const text = JSON.stringify(result.content);
     expect(text).toContain('license was empty and ignored');
-    expect(text).toContain('Page 400 came back empty');
+    expect(text).toContain('Page 50 came back empty');
   });
   it('preserves a complete ordinary record on both contract surfaces', async () => {
     const record = projectedObservation();
@@ -562,8 +584,8 @@ describe('input validation', () => {
   });
   it('bounds per_page and its default to the response budget', () => {
     expect(inaturalistSearchObservations.input.parse({}).per_page).toBe(10);
-    expect(inaturalistSearchObservations.input.safeParse({ per_page: 25 }).success).toBe(true);
-    expect(inaturalistSearchObservations.input.safeParse({ per_page: 26 }).success).toBe(true);
+    expect(inaturalistSearchObservations.input.safeParse({ per_page: 200 }).success).toBe(true);
+    expect(inaturalistSearchObservations.input.safeParse({ per_page: 201 }).success).toBe(true);
   });
 
   it('rejects an area given in two forms at once', async () => {
@@ -975,16 +997,13 @@ describe('has_more / next_cursor', () => {
     expect(structured).toMatchObject({
       has_more: true,
       truncated: true,
-      shown: 21,
+      shown: 25,
       cap: 25,
-      deferred: [22, 23, 24, 25].map((observation_id) => ({ observation_id })),
     });
     expect(structured).not.toHaveProperty('next_cursor');
     const expected =
-      'This page ends at the 10,000-result window upstream serves, and no cursor continues order_by "votes", order "desc". To continue past it, re-run with order_by "id" and order "desc" and follow next_cursor, or narrow the filters.';
-    expect(structured.notice).toBe(
-      `${expected} Some fetched records were deferred to keep this response within its byte budget. Retrieve every deferred observation_id with inaturalist_get_observation using the same include values. Deferred records remain available even when has_more is false.`,
-    );
+      'The next page would cross the 10,000-result window, and no cursor continues order_by "votes", order "desc". To continue past it, re-run with order_by "id" and order "desc" and follow next_cursor, or narrow the filters.';
+    expect(structured.notice).toBe(expected);
     const text = (result.content ?? [])
       .map((block) => ('text' in block ? block.text : ''))
       .join('');
@@ -1006,7 +1025,7 @@ describe('has_more / next_cursor', () => {
 
     expect(result.next_cursor).toBeUndefined();
     expect(getEnrichment(ctx).notice).toBe(
-      'This page ends at the 10,000-result window upstream serves, and no cursor continues order_by "id", order "asc". To continue past it, re-run with order_by "id" and order "desc" and follow next_cursor, or narrow the filters. Some fetched records were deferred to keep this response within its byte budget. Retrieve every deferred observation_id with inaturalist_get_observation using the same include values. Deferred records remain available even when has_more is false.',
+      'The next page would cross the 10,000-result window, and no cursor continues order_by "id", order "asc". To continue past it, re-run with order_by "id" and order "desc" and follow next_cursor, or narrow the filters.',
     );
   });
 
@@ -1112,7 +1131,7 @@ describe('has_more / next_cursor', () => {
 
     const result = await inaturalistSearchObservations.handler(input, ctx);
 
-    expect(result).toEqual({ total_results: 0, observations: [], deferred: [], has_more: false });
+    expect(result).toEqual({ total_results: 0, observations: [], has_more: false });
   });
 });
 
@@ -1172,8 +1191,12 @@ describe('zero-hit notice composition', () => {
     );
   });
 
-  it('points a zero-hit taxon search at the successor check in one upstream request, and only then', async () => {
+  it('points to the profile once when taxon status is unknown and skips unscoped lookups', async () => {
     const http = createFetchMock([
+      {
+        match: /\/taxa\/135056$/,
+        respond: Response.json({ results: [] }),
+      },
       {
         match: /api\.inaturalist\.org\/v1\/observations\?/,
         respond: () => Response.json({ total_results: 0, results: [] }),
@@ -1190,14 +1213,17 @@ describe('zero-hit notice composition', () => {
     http.install();
     try {
       const withTaxon = await runToolContract(inaturalistSearchObservations, { taxon_id: 135056 });
-      expect(http.calls).toHaveLength(1);
+      expect(http.calls).toHaveLength(2);
+      expect(http.calls[1]!.request.url).toBe('https://api.inaturalist.org/v1/taxa/135056');
       const notice = (withTaxon.structuredContent as { notice: string }).notice;
-      expect(notice).toContain(SUCCESSOR_POINTER);
+      expect(notice).toContain('Status of taxon_id 135056 is unknown');
       expect(notice).toContain('Only research-grade records were searched.');
-      expect(JSON.stringify(withTaxon.content)).toContain(SUCCESSOR_POINTER);
+      for (const surface of [notice, JSON.stringify(withTaxon.content)]) {
+        expect(surface.match(/inaturalist_get_taxon/g)).toHaveLength(1);
+      }
 
       const withoutTaxon = await runToolContract(inaturalistSearchObservations, { place_id: 1 });
-      expect(http.calls).toHaveLength(2);
+      expect(http.calls).toHaveLength(3);
       expect((withoutTaxon.structuredContent as { notice: string }).notice).not.toContain(
         'inaturalist_get_taxon',
       );
@@ -1448,10 +1474,10 @@ describe('captive cohort disclosure', () => {
       quality_grade: ['needs_id'],
       license: [],
       taxon_id: 47126,
-      per_page: 26,
+      per_page: 201,
     });
     expect((result.structuredContent as { notice?: string }).notice).toBe(
-      `per_page 26 was clamped to 25. license was empty and ignored; omit empty filters to search without those restrictions. ${CAPTIVE_COHORT} ${TAXON_FRAGMENTS}`,
+      `per_page 201 was clamped to 200. license was empty and ignored; omit empty filters to search without those restrictions. ${CAPTIVE_COHORT} ${TAXON_FRAGMENTS}`,
     );
   });
 
@@ -1506,7 +1532,6 @@ describe('format()', () => {
     const result = {
       total_results: 4_660_480,
       observations: [projectedObservation()],
-      deferred: [],
       next_cursor: '401617560',
       has_more: true,
     };
@@ -1521,7 +1546,7 @@ describe('format()', () => {
   });
 
   it('renders next_cursor as "none" when absent', () => {
-    const result = { total_results: 0, observations: [], deferred: [], has_more: false };
+    const result = { total_results: 0, observations: [], has_more: false };
     const [block] = inaturalistSearchObservations.format?.(result) ?? [];
     const text = block && 'text' in block ? block.text : '';
 
@@ -1638,7 +1663,9 @@ describe('an id-descending walk through the real service', () => {
     );
     http.install();
     try {
+      const filters = { ident_taxon_id: [1579017, 5097], expected_nearby: false };
       const first = await runToolContract(inaturalistSearchObservations, {
+        ...filters,
         order_by: 'id',
         order: 'desc',
         per_page: 10,
@@ -1647,7 +1674,14 @@ describe('an id-descending walk through the real service', () => {
       expect(cursor).toBe('21');
       ids.splice(10);
 
-      const end = await runToolContract(inaturalistSearchObservations, { cursor, per_page: 10 });
+      const end = await runToolContract(inaturalistSearchObservations, {
+        ...filters,
+        cursor,
+        per_page: 10,
+      });
+      const query = new URL(http.calls[1]!.request.url).searchParams;
+      expect(query.get('ident_taxon_id_exclusive')).toBe('1579017,5097');
+      expect(query.get('expected_nearby')).toBe('false');
       const expected =
         'No records below cursor 21 match these filters, so the id-descending walk is complete.';
       expect(end.structuredContent).toMatchObject({
@@ -1668,11 +1702,11 @@ describe('an id-descending walk through the real service', () => {
     const result = await runToolContract(inaturalistSearchObservations, {
       place_id: 1282,
       cursor: '1',
-      per_page: 26,
+      per_page: 201,
       captive: true,
     });
     expect((result.structuredContent as { notice?: string }).notice).toBe(
-      `per_page 26 was clamped to 25. ${CAPTIVE_COHORT} No records below cursor 1 match these filters, so the id-descending walk is complete.`,
+      `per_page 201 was clamped to 200. ${CAPTIVE_COHORT} No records below cursor 1 match these filters, so the id-descending walk is complete.`,
     );
   });
 });
@@ -1688,6 +1722,8 @@ describe('a page past the end of the results', () => {
       d2: '2020-07-01',
       per_page: 25,
       page: 40,
+      ident_taxon_id: [5097],
+      expected_nearby: true,
     });
 
     expect(result.isError).toBeFalsy();

@@ -153,6 +153,83 @@ describe('daily request budget', () => {
   );
 });
 
+describe.each([inaturalistSearchObservations, inaturalistGetSpeciesCounts])(
+  '$name identification taxa and geomodel score',
+  (definition) => {
+    it('explains the missing-score case before callers select a filter', () => {
+      expect(definition.description).toContain('expected_nearby exclude unscored observations');
+    });
+
+    it.each([
+      { args: { ident_taxon_id: [5097] }, ids: '5097' },
+      { args: { ident_taxon_id: [1579017, 5097] }, ids: '1579017,5097' },
+      { args: { ident_taxon_id: [5097], taxon_id: 1579017 }, ids: '5097', taxon: '1579017' },
+      { args: { expected_nearby: true }, score: 'true' },
+      { args: { expected_nearby: false }, score: 'false' },
+      {
+        args: { ident_taxon_id: [5097, 999999999], expected_nearby: false },
+        ids: '5097,999999999',
+        score: 'false',
+      },
+      { args: { ident_taxon_id: [] } },
+    ])('forwards $args and explains a zero hit', async ({ args, ids, taxon, score }) => {
+      const http = createFetchMock([
+        {
+          match: /\/taxa\/1579017$/,
+          respond: Response.json({ results: [{ id: 1579017, is_active: true }] }),
+        },
+        {
+          match: /\/observations/,
+          respond: () => Response.json({ total_results: 0, results: [] }),
+        },
+      ]);
+      http.install();
+      try {
+        const result = await runToolContract(definition, args);
+        expect(result.structuredContent).toMatchObject({ total_results: 0, shown: 0 });
+        expect(http.calls).toHaveLength(taxon ? 2 : 1);
+        if (taxon)
+          expect(http.calls[1]!.request.url).toBe('https://api.inaturalist.org/v1/taxa/1579017');
+        const query = new URL(http.calls[0]!.request.url).searchParams;
+        expect(query.has('ident_taxon_id')).toBe(false);
+        expect(query.get('ident_taxon_id_exclusive')).toBe(ids ?? null);
+        expect(query.get('taxon_id')).toBe(taxon ?? null);
+        expect(query.get('expected_nearby')).toBe(score ?? null);
+        const hasIds = 'ident_taxon_id' in args;
+        for (const surface of [result.structuredContent, result.content]) {
+          const text = JSON.stringify(surface);
+          expect(text.match(/ident_taxon_id/g) ?? []).toHaveLength(hasIds ? 1 : 0);
+          expect(text.match(/expected_nearby/g) ?? []).toHaveLength(score ? 1 : 0);
+          if (ids) expect(text).toMatch(/drop ident_taxon_id/i);
+          else if (hasIds) expect(text).toContain('ident_taxon_id was empty and ignored');
+          if (score) expect(text).toMatch(/drop expected_nearby/i);
+        }
+      } finally {
+        http.restore();
+      }
+    });
+
+    it.each([{ ident_taxon_id: [5097, 0] }, { expected_nearby: 'sometimes' }])(
+      'rejects %j before I/O',
+      async (args) => {
+        const http = createFetchMock([]);
+        http.install();
+        try {
+          const contract: Parameters<typeof runToolContract>[0] = definition;
+          const result = await runToolContract(contract, args);
+          expect(result.structuredContent).toMatchObject({
+            error: { code: JsonRpcErrorCode.InvalidParams, data: { reason: 'invalid_arguments' } },
+          });
+          expect(JSON.stringify(result.content)).toContain(Object.keys(args)[0]);
+          expect(http.calls).toHaveLength(0);
+        } finally {
+          http.restore();
+        }
+      },
+    );
+  },
+);
+
 describe('search filters on the wire', () => {
   it.each([
     [inaturalistSearchObservations, {}, ['hrank', 'lrank', 'search_on', 'order_by', 'order']],
@@ -200,6 +277,10 @@ describe('search filters on the wire', () => {
     async (definition, extra) => {
       const http = createFetchMock([
         {
+          match: /\/taxa\/48662$/,
+          respond: Response.json({ results: [{ id: 48662, is_active: true }] }),
+        },
+        {
           match: /./,
           respond: (request) =>
             Response.json(
@@ -218,7 +299,7 @@ describe('search filters on the wire', () => {
           radius: 20041,
         });
         expect(result.isError).toBeFalsy();
-        expect(http.calls).toHaveLength(1);
+        expect(http.calls).toHaveLength('taxon_id' in extra ? 2 : 1);
         const query = new URL(http.calls[0]!.request.url).searchParams;
         expect(query.get('radius')).toBe('20040');
         expect(query.get('lat')).toBe('47.6');

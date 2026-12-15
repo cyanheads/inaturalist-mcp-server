@@ -73,7 +73,7 @@ const calls = [
 describe('quality-grade compatibility', () => {
   it.each(calls)(
     '%s accepts repaired lists and deduplicates without changing order',
-    async (_name, call) => {
+    async (name, call) => {
       for (const [value, expected] of [
         ['research', 'research'],
         ['["needs_id","research","needs_id"]', 'needs_id,research'],
@@ -81,6 +81,10 @@ describe('quality-grade compatibility', () => {
         [['needs_id', 'research', 'needs_id'], 'needs_id,research'],
       ] as const) {
         const http = createFetchMock([
+          {
+            match: /\/taxa\/1$/,
+            respond: Response.json({ results: [{ id: 1, is_active: true }] }),
+          },
           {
             match: /api\.inaturalist\.org/,
             respond: () => Response.json({ total_results: 0, results: [] }),
@@ -90,7 +94,9 @@ describe('quality-grade compatibility', () => {
         try {
           const result = await call(value);
           expect(result.isError).toBeFalsy();
-          expect(http.calls).toHaveLength(1);
+          expect(http.calls).toHaveLength(name === 'similar' ? 2 : 1);
+          if (name === 'similar')
+            expect(http.calls[1]!.request.url).toBe('https://api.inaturalist.org/v1/taxa/1');
           expect(new URL(http.calls[0]!.request.url).searchParams.get('quality_grade')).toBe(
             expected,
           );

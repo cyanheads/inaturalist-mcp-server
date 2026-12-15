@@ -23,7 +23,7 @@ beforeEach(() => {
 });
 
 describe('ranking limits', () => {
-  it('uses 250 before checking the leaderboard page-two window', async () => {
+  it('retains a full second page of 250 at the leaderboard boundary', async () => {
     fake.getLeaderboard.mockResolvedValue({
       total: 501,
       entries: Array.from({ length: 250 }, (_, i) => leaderboardEntry({ rank: 251 + i })),
@@ -31,39 +31,104 @@ describe('ranking limits', () => {
     const result = await runToolContract(inaturalistGetLeaderboard, {
       kind: 'observers',
       page: 2,
-      per_page: 251,
+      per_page: 250,
     });
-    expect(result.isError).toBeFalsy();
-    expect(fake.getLeaderboard.mock.calls[0]?.[1]).toMatchObject({ page: 2, per_page: 250 });
-    expect(result.structuredContent).toMatchObject({
-      shown: 250,
-      cap: 250,
-      truncated: true,
-      notice: expect.stringContaining('per_page 251 was clamped to 250'),
-    });
+    expect(result.structuredContent).toMatchObject({ shown: 250, cap: 250, truncated: true });
     expect(JSON.stringify(result.content)).toContain('500-entry ceiling');
-    expect(JSON.stringify(result.content)).toContain('per_page 251 was clamped to 250');
+    expect(JSON.stringify(result.content)).toContain('500. **');
   });
-  it.each([0, 1, 50])(
+  it.each(['observers', 'identifiers'] as const)(
+    'applies the whole %s window before paging',
+    async (kind) => {
+      fake.getLeaderboard.mockResolvedValue({
+        total: 501,
+        entries: Array.from({ length: 500 }, (_, i) => leaderboardEntry({ rank: i + 1 })),
+      });
+      const result = await runToolContract(inaturalistGetLeaderboard, { kind, per_page: 501 });
+      expect(fake.getLeaderboard.mock.calls[0]?.[1]).toMatchObject({ page: 1, per_page: 500 });
+      expect(result.structuredContent).toMatchObject({
+        shown: 500,
+        cap: 500,
+        truncated: true,
+        notice: expect.stringContaining('per_page 501 was clamped to 500'),
+      });
+      const text = JSON.stringify(result.content);
+      expect(text).toContain('500-entry ceiling');
+      expect(text).toContain('per_page 501 was clamped to 500');
+      expect(text).not.toContain('Raise page');
+    },
+  );
+  it.each([251, 300, 500, 501])(
+    'rejects page 2 × %i before I/O with whole-window recovery',
+    async (per_page) => {
+      const result = await runToolContract(inaturalistGetLeaderboard, {
+        kind: 'observers',
+        page: 2,
+        per_page,
+      });
+      expect(result.structuredContent).toMatchObject({
+        error: {
+          data: {
+            reason: 'leaderboard_window_exceeded',
+            recovery: { hint: expect.stringContaining('page 1 with per_page 500') },
+          },
+        },
+      });
+      expect(JSON.stringify(result.content)).toContain('page 1 with per_page 500');
+      expect(JSON.stringify(result.content)).not.toContain('empty page');
+      expect(fake.getLeaderboard).not.toHaveBeenCalled();
+    },
+  );
+  it.each([
+    [1, 300, 400],
+    [3, 166, 510],
+  ])('recovers ranks past page %i × %i', async (page, per_page, total) => {
+    fake.getLeaderboard.mockResolvedValue({
+      total,
+      entries: Array.from({ length: per_page }, (_, i) =>
+        leaderboardEntry({ rank: (page - 1) * per_page + i + 1 }),
+      ),
+    });
+    const result = await runToolContract(inaturalistGetLeaderboard, {
+      kind: 'identifiers',
+      page,
+      per_page,
+    });
+    expect(result.structuredContent).toMatchObject({
+      truncated: true,
+      notice: expect.stringContaining('page 1 with per_page 500'),
+    });
+    const text = JSON.stringify(result.content);
+    expect(text).toContain('page 1 with per_page 500');
+    expect(text).not.toContain('ends at the 500');
+    expect(text).not.toContain('Raise page');
+  });
+  it.each([0, 1, 500])(
     'composes species clamp and empty-array notices for %s returned rows',
     async (count) => {
       fake.getSpeciesCounts.mockResolvedValue({
-        total: count === 0 ? 0 : 51,
+        total: count === 0 ? 0 : 501,
         species: Array.from({ length: count }, (_, i) => speciesCount({ position: i + 1 })),
       });
       const result = await runToolContract(inaturalistGetSpeciesCounts, {
-        per_page: 51,
+        per_page: 501,
         iconic_taxa: [],
       });
       expect(result.isError).toBeFalsy();
-      expect(fake.getSpeciesCounts.mock.calls[0]?.[0]).toMatchObject({ per_page: 50 });
+      expect(fake.getSpeciesCounts.mock.calls[0]?.[0]).toMatchObject({ per_page: 500 });
       expect(result.structuredContent).toMatchObject({
         shown: count,
-        cap: 50,
-        truncated: count === 50,
-        notice: expect.stringContaining('per_page 51 was clamped to 50'),
+        cap: 500,
+        truncated: count === 500,
+        notice: expect.stringContaining('per_page 501 was clamped to 500'),
       });
       expect(JSON.stringify(result.content)).toContain('iconic_taxa was empty and ignored');
+      if (count === 500) {
+        expect(JSON.stringify(result.content)).not.toContain('raise per_page');
+        expect(result.structuredContent).toMatchObject({
+          notice: expect.stringContaining('Raise page'),
+        });
+      }
     },
   );
   it.each([0, 1, 51])('composes similar-species clamp with %s upstream rows', async (count) => {

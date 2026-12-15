@@ -6,14 +6,16 @@ import { type Context, z } from '@cyanheads/mcp-ts-core';
 import { createCounter } from '@cyanheads/mcp-ts-core/utils';
 import { getServerConfig } from '@/config/server-config.js';
 
-/** Historical input maxima, retained by strict-mode schemas. */
+/** Limits applied before pagination and advertised in strict mode. */
 export const LIMIT_CAPS = {
-  resolveName: 30,
+  taxonAutocomplete: 30,
+  taxonBrowse: 500,
+  recordSearch: 100,
   findPlaces: 30,
-  searchObservations: 25,
-  speciesCounts: 50,
+  searchObservations: 200,
+  speciesCounts: 500,
   similarSpecies: 50,
-  leaderboard: 250,
+  leaderboard: 500,
   observationBatch: 10,
   submittedObservationIds: 100,
   /** Above the longest by-id array measured (1,393 comments), so one call can take a whole thread. */

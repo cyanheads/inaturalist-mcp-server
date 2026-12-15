@@ -44,16 +44,13 @@ import {
   renderObservation,
   SearchObservationSchema,
 } from '@/mcp-server/tools/observation-record.js';
+import { taxonStatusNotice } from '@/mcp-server/tools/taxon-status-notice.js';
 import {
   getINaturalistService,
   type QueryParams,
 } from '@/services/inaturalist/inaturalist-service.js';
 import type { ObservationExpansion } from '@/services/inaturalist/types.js';
 import { LICENSE_CODES } from '@/services/inaturalist/vocabularies.js';
-
-const RESPONSE_BUDGET_BYTES = 50_000;
-const RESPONSE_OVERHEAD_BYTES = 4_096;
-const utf8 = new TextEncoder();
 
 const ORDER_BY = [
   'created_at',
@@ -84,21 +81,6 @@ const SearchPageSchema = z.object({
       'How many records upstream reports as matching. An estimate over a live index — it drifts between calls seconds apart.',
     ),
   observations: z.array(SearchObservationSchema).describe('The matching sightings, projected.'),
-  deferred: z
-    .array(
-      z
-        .object({
-          observation_id: z
-            .number()
-            .describe(
-              'Observation id to retrieve through inaturalist_get_observation with the same include values.',
-            ),
-        })
-        .describe('One fetched observation deferred for a by-id call.'),
-    )
-    .describe(
-      'Ordered ids of the fetched-page suffix omitted from observations to meet the response budget. Empty when the whole page fits; independent of has_more.',
-    ),
   next_cursor: z
     .string()
     .optional()
@@ -108,7 +90,7 @@ const SearchPageSchema = z.object({
   has_more: z
     .boolean()
     .describe(
-      'True when the fetched page filled the applied per_page and more records follow, independent of deferred ids. An exactly full final page is false; under a cursor, total_results counts only the records below the cursor, so a full page whose total equals per_page ends the walk.',
+      'True when the fetched page filled the applied per_page and more records follow. An exactly full final page is false; under a cursor, total_results counts only the records below the cursor, so a full page whose total equals per_page ends the walk.',
     ),
 });
 
@@ -116,7 +98,7 @@ type SearchPage = z.infer<typeof SearchPageSchema>;
 
 export const inaturalistSearchObservations = tool('inaturalist_search_observations', {
   description:
-    'Search georeferenced wildlife sightings by area, date, taxon, quality grade, annotation, conservation status, observer, project, and licence. Returns a projected record per sighting with coordinates, licence, first photo, and identification counts. An area is given in exactly one form — place_id, the lat/lng/radius triple in kilometres, or a four-corner bounding box — and defaults to research-grade, wild-only records, which are echoed back on every call. Identifications and comments are deliberately not expandable here; fetch them for specific records with inaturalist_get_observation. page walks the first 10,000 results under any ordering; past 10,000, order by id descending (order_by "id", order "desc") and pass each page’s next_cursor as cursor.',
+    'Search georeferenced wildlife sightings by area, date, taxon, quality grade, annotation, conservation status, observer, project, and licence. Use ident_taxon_id to require every listed taxon among current, non-hidden identifications. Both values of expected_nearby exclude unscored observations. Omit it to include them. Returns a projected record per sighting with coordinates, licence, first photo, and identification counts. An area is given in exactly one form — place_id, the lat/lng/radius triple in kilometres, or a four-corner bounding box — and defaults to research-grade, wild-only records, which are echoed back on every call. Identifications and comments are deliberately not expandable here; fetch them for specific records with inaturalist_get_observation. page walks the first 10,000 results under any ordering; past 10,000, order by id descending (order_by "id", order "desc") and pass each page’s next_cursor as cursor.',
   annotations: { readOnlyHint: true, openWorldHint: true },
 
   input: z.object({
@@ -216,7 +198,7 @@ export const inaturalistSearchObservations = tool('inaturalist_search_observatio
     per_page: limitSchema(
       LIMIT_CAPS.searchObservations,
       10,
-      'Records fetched per page. Complete records may be deferred to keep the response within its byte budget; retrieve deferred ids through inaturalist_get_observation with the same include values.',
+      'Records returned per page. Use a smaller page when expanding photos, sounds or annotations.',
     ),
     include: z
       .array(z.enum(['photos', 'annotations', 'sounds']))
@@ -244,14 +226,14 @@ export const inaturalistSearchObservations = tool('inaturalist_search_observatio
           .describe('True when a cursor overrode the requested ordering.'),
       })
       .describe('The server-applied defaults and overrides that determine what this answer means.'),
-    truncated: z.boolean().describe('True when records were deferred or more pages follow.'),
+    truncated: z.boolean().describe('True when more pages follow.'),
     shown: z.number().describe('How many records this page carries.'),
     cap: z.number().describe('The per_page that was applied.'),
     notice: z
       .string()
       .optional()
       .describe(
-        'Composed guidance for applied limits, ignored filters, empty pages, deferred ids and pagination.',
+        'Guidance for applied limits, ignored filters, taxon status, empty pages and pagination.',
       ),
   },
 
@@ -296,7 +278,7 @@ export const inaturalistSearchObservations = tool('inaturalist_search_observatio
       code: JsonRpcErrorCode.ValidationError,
       when: 'page multiplied by per_page would reach past the upstream 10,000-result window.',
       recovery:
-        'Past 10,000 results only the cursor continues, and only on an id-descending walk: re-run with order_by "id" and order "desc", then pass each page\'s next_cursor as cursor. Otherwise narrow the filters to bring the records into the first 10,000.',
+        'Omit page to restart the search. Past 10,000 results only the cursor continues, and only on an id-descending walk: re-run with order_by "id" and order "desc", then pass each page\'s next_cursor as cursor. Otherwise narrow the filters to bring the records into the first 10,000.',
     },
     {
       reason: 'conflicting_pagination',
@@ -443,6 +425,8 @@ export const inaturalistSearchObservations = tool('inaturalist_search_observatio
       native: input.native,
       introduced: input.introduced,
       endemic: input.endemic,
+      ident_taxon_id_exclusive: input.ident_taxon_id,
+      expected_nearby: input.expected_nearby,
       licensed: input.licensed,
       photo_licensed: input.photo_licensed,
       sounds: input.sounds,
@@ -480,9 +464,11 @@ export const inaturalistSearchObservations = tool('inaturalist_search_observatio
       ignoredFilters,
       annotationFilterNotice(input),
       captiveCohortNotice(input),
+      await taxonStatusNotice(input.taxon_id, ctx),
     ].filter((notice): notice is string => notice !== undefined);
 
-    /** Required disclosure on every path; nonempty pages update it after budgeting. */
+    /** A cursor starts page 1 of a new id_below query. An exactly full final page ends either walk. */
+    const hasMore = observations.length >= perPage && page * perPage < total;
     ctx.enrich({
       applied_filters: {
         quality_grade: input.quality_grade,
@@ -491,7 +477,7 @@ export const inaturalistSearchObservations = tool('inaturalist_search_observatio
         order,
         ordering_forced_by_cursor: usingCursor,
       },
-      truncated: false,
+      truncated: hasMore,
       shown: observations.length,
       cap: perPage,
     });
@@ -512,19 +498,9 @@ export const inaturalistSearchObservations = tool('inaturalist_search_observatio
         emptyNotice = zeroHitNotice(input);
       }
       ctx.enrich.notice([...notices, emptyNotice].join(' '));
-      return { total_results: total, observations, deferred: [], has_more: false };
+      return { total_results: total, observations, has_more: false };
     }
 
-    /**
-     * A full page is necessary but not sufficient: an exactly-full final page is
-     * reported as the end rather than sending the agent after a page that does
-     * not exist. A cursor request is page 1 of an `id_below` query whose total
-     * counts only the records below the cursor, so both paths compare the
-     * records through this page with the total. `observations` is the full
-     * upstream page; byte-budget deferral comes after and does not move the end.
-     */
-    const hasMore =
-      observations.length >= perPage && (usingCursor ? perPage : page * perPage) < total;
     // `id_below` continues only an id-descending walk: under any other ordering
     // it repeats or skips records, and under `id asc` it walks back over page 1.
     const idDescending = orderBy === 'id' && order === 'desc';
@@ -535,7 +511,7 @@ export const inaturalistSearchObservations = tool('inaturalist_search_observatio
       if (nextCursor) {
         guidance = `More records match. Pass cursor "${nextCursor}" to continue; beyond 10,000 results the cursor is the only mechanism that works.`;
       } else if (exceedsWindow(page + 1, perPage, RESULT_WINDOW)) {
-        guidance = `This page ends at the 10,000-result window upstream serves, and no cursor continues order_by "${orderBy}", order "${order}". To continue past it, re-run with order_by "id" and order "desc" and follow next_cursor, or narrow the filters.`;
+        guidance = `The next page would cross the 10,000-result window, and no cursor continues order_by "${orderBy}", order "${order}". To continue past it, re-run with order_by "id" and order "desc" and follow next_cursor, or narrow the filters.`;
       }
       notices.push(guidance);
     }
@@ -543,31 +519,9 @@ export const inaturalistSearchObservations = tool('inaturalist_search_observatio
     const result: SearchPage = {
       total_results: total,
       observations,
-      deferred: [],
       ...(nextCursor ? { next_cursor: nextCursor } : {}),
       has_more: hasMore,
     };
-    /** The delivery formatter sizes both surfaces; the reserve covers enrichment, its trailer and SDK metadata. */
-    let shown = observations.length;
-    while (
-      shown > 0 &&
-      utf8.encode(JSON.stringify({ content: formatSearchPage(result), structuredContent: result }))
-        .byteLength >
-        RESPONSE_BUDGET_BYTES - RESPONSE_OVERHEAD_BYTES
-    ) {
-      shown -= 1;
-      result.observations = observations.slice(0, shown);
-      result.deferred = observations.slice(shown).map(({ id }) => ({ observation_id: id }));
-    }
-    if (result.deferred.length > 0)
-      notices.push(
-        'Some fetched records were deferred to keep this response within its byte budget. Retrieve every deferred observation_id with inaturalist_get_observation using the same include values. Deferred records remain available even when has_more is false.',
-      );
-    ctx.enrich({
-      truncated: hasMore || result.deferred.length > 0,
-      shown: result.observations.length,
-      cap: perPage,
-    });
     if (notices.length > 0) ctx.enrich.notice(notices.join(' '));
     return result;
   },
@@ -583,11 +537,6 @@ function formatSearchPage(result: SearchPage) {
     lines.push('');
     lines.push(...renderObservation(observation));
   }
-  lines.push(`**deferred:** ${JSON.stringify(result.deferred)}`);
-  if (result.deferred.length > 0)
-    lines.push(
-      'Retrieve deferred observation_id values through inaturalist_get_observation with the same include values.',
-    );
   return [{ type: 'text' as const, text: lines.join('\n') }];
 }
 
@@ -622,11 +571,8 @@ function zeroHitNotice(
     fragments.push(`Relax supplied filters one at a time: ${optionalGuidance.join(', ')}.`);
 
   if (input.taxon_id !== undefined) {
-    // A retired id matches nothing; its successors are one get_taxon call away,
-    // so the search itself stays a single upstream request.
     fragments.push(
       'No sightings of that taxon match the other filters. Confirm taxon_id with inaturalist_resolve_name, or drop it.',
-      'Check taxon_id with inaturalist_get_taxon: an inactive taxon lists its successors.',
     );
   }
   const observerKey = input.user_id !== undefined ? 'user_id' : 'user_login';
@@ -664,7 +610,7 @@ function zeroHitNotice(
   }
   if (input.d1 !== undefined || input.d2 !== undefined) {
     fragments.push(
-      `No sightings fall in ${input.d1 ?? 'any start'}…${input.d2 ?? 'any end'}. Widen the range, or call inaturalist_get_histogram with the same filters to see which months have records.`,
+      `No sightings fall in ${input.d1 ?? 'any start'}…${input.d2 ?? 'any end'}. Widen the range, or call inaturalist_get_histogram with only the filters it supports. Dropping unsupported filters can change which sightings the histogram counts.`,
     );
   }
   if (input.place_id !== undefined) {

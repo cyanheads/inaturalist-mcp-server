@@ -23,6 +23,7 @@ import {
   resolveDateRange,
   resolveObserver,
 } from '@/mcp-server/tools/observation-filters.js';
+import { taxonStatusNotice } from '@/mcp-server/tools/taxon-status-notice.js';
 import {
   getINaturalistService,
   type QueryParams,
@@ -124,7 +125,9 @@ export const inaturalistGetHistogram = tool('inaturalist_get_histogram', {
     notice: z
       .string()
       .optional()
-      .describe('Generated window start, filter guidance, and continuation when buckets are cut.'),
+      .describe(
+        'Generated window start, taxon status, filter guidance and continuation when buckets are cut.',
+      ),
   },
 
   enrichmentTrailer: {
@@ -292,6 +295,9 @@ export const inaturalistGetHistogram = tool('inaturalist_get_histogram', {
     // would not help. The notice is written once, on whichever call applies.
     const radiusNotice = radiusClampNotice(area.radiusClamp, ctx, 'inaturalist_get_histogram');
     const notice = [
+      generatedStart && total === 0
+        ? `Try ${windowStart === '0000-01-01' ? '' : `an earlier ${lowerField} or `}a seasonal interval (month_of_year or week_of_year).`
+        : undefined,
       radiusNotice,
       emptyFilterNotice(input),
       annotationFilterNotice(input),
@@ -299,8 +305,9 @@ export const inaturalistGetHistogram = tool('inaturalist_get_histogram', {
         ? `Using generated ${lowerField}=${windowStart} as the histogram window start. total sums this window's upstream buckets, including any not shown.`
         : undefined,
       captiveCohortNotice(input),
+      await taxonStatusNotice(input.taxon_id, ctx),
       total === 0
-        ? zeroHitNotice(input, Object.keys(area.value).length > 0, windowStart)
+        ? zeroHitNotice(input, Object.keys(area.value).length > 0, generatedStart)
         : undefined,
     ]
       .filter(Boolean)
@@ -372,9 +379,7 @@ function continuationNotice(
 }
 
 /**
- * Names what most likely emptied every bucket: the date range when one was
- * set, otherwise the annotation or iconic-group filter when one was given, the
- * taxon only when one was given, and the area only when one was named. A
+ * Describe the intersection without attributing the result to one filter. A
  * `term_value_id` from another attribute zeroes every bucket, so an annotation
  * filter always carries the pairing check. The finding says no records match
  * the filters, never that none exist: the default cohort leaves out needs_id,
@@ -397,7 +402,7 @@ function zeroHitNotice(
     project_id?: number | undefined;
   },
   hasArea: boolean,
-  windowStart?: string,
+  generatedStart: boolean,
 ): string {
   const where = hasArea ? ' in that area' : '';
   const hasTaxon = input.taxon_id !== undefined;
@@ -412,24 +417,29 @@ function zeroHitNotice(
     ...(iconic ? [`iconic_taxa ${iconic}`] : []),
   ];
 
-  let finding =
-    windowStart !== undefined
-      ? `Every bucket is zero — no records${of}${where} match the histogram window and other filters.`
-      : `Every bucket is zero — no records${of}${where} match these filters.`;
-  const bounds = [
-    ...(input.d1 !== undefined || input.d2 !== undefined
-      ? [`observation-date d1/d2 ${input.d1 ?? 'any start'}…${input.d2 ?? 'any end'}`]
-      : []),
-    ...(input.created_d1 !== undefined || input.created_d2 !== undefined
-      ? [
-          `upload-date created_d1/created_d2 ${input.created_d1 ?? 'any start'}…${input.created_d2 ?? 'any end'}`,
-        ]
-      : []),
-  ];
+  const bounds: string[] = [];
+  if (input.d1 !== undefined || input.d2 !== undefined) {
+    bounds.push(
+      generatedStart && input.d1 === undefined
+        ? `observation-date d2=${input.d2}`
+        : `observation-date d1/d2 ${input.d1 ?? 'any start'}…${input.d2 ?? 'any end'}`,
+    );
+  }
+  if (input.created_d1 !== undefined || input.created_d2 !== undefined) {
+    bounds.push(
+      generatedStart && input.created_d1 === undefined
+        ? `upload-date created_d2=${input.created_d2}`
+        : `upload-date created_d1/created_d2 ${input.created_d1 ?? 'any start'}…${input.created_d2 ?? 'any end'}`,
+    );
+  }
+  const prefix = `Every bucket is zero — no records${of}${where} match`;
+  let finding: string;
   if (bounds.length > 0) {
-    finding = `Every bucket is zero — no records${of}${where} match the combined filters. The supplied ${bounds.join(' and ')} may narrow the intersection; widen or drop those bounds.`;
-  } else if (narrowing.length > 0) {
-    finding = `Every bucket is zero — no records${of}${where} match ${narrowing.join(' and ')}.`;
+    finding = `${prefix} the combined filters. The supplied ${bounds.join(' and ')} may narrow the intersection; widen or drop those bounds.`;
+  } else if (generatedStart) {
+    finding = `${prefix} the histogram window and other filters${narrowing.length ? `, including ${narrowing.join(' and ')}` : ''}.`;
+  } else {
+    finding = `${prefix} ${narrowing.length ? narrowing.join(' and ') : 'these filters'}.`;
   }
   const filterChecks = [
     ...(input.user_id !== undefined || input.user_login !== undefined

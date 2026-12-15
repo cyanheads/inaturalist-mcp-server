@@ -12,6 +12,7 @@ import {
   blankAsUnset,
   captiveCohortNotice,
   dateRangeInputShape,
+  emptyFilterNotice,
   emptyPageNotice,
   exceedsWindow,
   monthInputShape,
@@ -42,6 +43,21 @@ describe('blankAsUnset optional enums', () => {
 
 describe('taxon status and month filters', () => {
   const schema = z.object({ ...taxonStatusInputShape, ...monthInputShape });
+  it.each([0, -1, 1.5, '5097', null, Number.MAX_SAFE_INTEGER + 1])(
+    'rejects an invalid member among identification taxon ids: %j',
+    (id) => {
+      expect(schema.safeParse({ ident_taxon_id: [5097, id] }).success).toBe(false);
+    },
+  );
+  it('retains explicit score filters and distinguishes ignored ids from applied ones', () => {
+    const filters = { ident_taxon_id: [1579017, 5097], expected_nearby: false };
+    expect(schema.parse(filters)).toEqual(filters);
+    expect(emptyFilterNotice(filters)).toBeUndefined();
+    expect(emptyFilterNotice(schema.parse({ ident_taxon_id: [] }))).toBe(
+      'ident_taxon_id was empty and ignored; omit empty filters to search without those restrictions.',
+    );
+    expect(schema.safeParse({ expected_nearby: 2 }).success).toBe(false);
+  });
   it.each([0, 13, 1.5])('rejects invalid observed month %s', (month) => {
     expect(schema.safeParse({ month: [month] }).success).toBe(false);
   });
@@ -491,6 +507,9 @@ describe('wideningGuidance', () => {
     [{ license: ['cc0'] }, 'Drop license.'],
     [{ photo_license: ['cc-by'] }, 'Drop photo_license.'],
     [{ licensed: false }, 'Drop licensed.'],
+    [{ expected_nearby: false }, 'Drop expected_nearby.'],
+    [{ expected_nearby: true }, 'Drop expected_nearby.'],
+    [{ ident_taxon_id: [1579017, 5097] }, 'Drop ident_taxon_id.'],
     [{ photo_licensed: true }, 'Drop photo_licensed.'],
     [{ iconic_taxa: ['Chromista'] }, 'Drop iconic_taxa.'],
   ] as const)('names the supplied filter %j in the drop list', (filter, expected) => {
@@ -525,6 +544,7 @@ describe('wideningGuidance', () => {
         {
           quality_grade: ['research', 'needs_id'],
           license: [],
+          ident_taxon_id: [],
           photo_license: [],
           iconic_taxa: [],
         },

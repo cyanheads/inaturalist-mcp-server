@@ -26,6 +26,7 @@ import {
   wideningGuidance,
 } from '@/mcp-server/tools/observation-filters.js';
 import { inlineText } from '@/mcp-server/tools/observation-record.js';
+import { taxonStatusNotice } from '@/mcp-server/tools/taxon-status-notice.js';
 import {
   getINaturalistService,
   type QueryParams,
@@ -60,7 +61,7 @@ export const inaturalistGetLeaderboard = tool('inaturalist_get_leaderboard', {
     per_page: limitSchema(
       LIMIT_CAPS.leaderboard,
       25,
-      'Entries per page. Two ceiling-sized pages cover the 500-entry window.',
+      'Entries per page. Use page 1 with per_page 500 for the entire ranking window.',
     ),
   }),
 
@@ -72,7 +73,7 @@ export const inaturalistGetLeaderboard = tool('inaturalist_get_leaderboard', {
     total_results: z
       .number()
       .describe(
-        'How many people upstream reports as matching. Far larger than the 500 this leaderboard can actually address.',
+        'How many people upstream reports as matching. This can be larger than the 500 this leaderboard can actually address.',
       ),
     entries: z
       .array(
@@ -110,9 +111,7 @@ export const inaturalistGetLeaderboard = tool('inaturalist_get_leaderboard', {
     notice: z
       .string()
       .optional()
-      .describe(
-        'Guidance when nobody matched, when the page is past the last one holding entries, or how to reach further down the ranking.',
-      ),
+      .describe('Taxon status, empty-result guidance and how to reach further down the ranking.'),
   },
 
   enrichmentTrailer: {
@@ -171,7 +170,7 @@ export const inaturalistGetLeaderboard = tool('inaturalist_get_leaderboard', {
       code: JsonRpcErrorCode.ValidationError,
       when: 'page multiplied by per_page would reach past the 500 entries these endpoints rank.',
       recovery:
-        'This leaderboard only ranks the top 500 entries; page and per_page must multiply to 500 or less. Narrow the area, date range, or taxon_id to bring a specific user’s rank into the top 500 instead.',
+        'Request page 1 with per_page 500 for the full ranking window, or keep page × per_page at or below 500. Narrow the area, date range, or taxon_id to rank a smaller field.',
     },
     {
       reason: 'unknown_taxon_id',
@@ -210,7 +209,6 @@ export const inaturalistGetLeaderboard = tool('inaturalist_get_leaderboard', {
       throw ctx.fail('invalid_geography', area.message);
     }
     const radiusNotice = radiusClampNotice(area.radiusClamp, ctx, 'inaturalist_get_leaderboard');
-    const clampNotice = [limitNotice, radiusNotice].filter(Boolean).join(' ');
 
     const dates = resolveDateRange(input);
     if (!dates.ok) {
@@ -222,12 +220,11 @@ export const inaturalistGetLeaderboard = tool('inaturalist_get_leaderboard', {
       throw ctx.fail('conflicting_observer', observer.message);
     }
 
-    // Past 500 both endpoints answer 200 with an empty page, which an agent
-    // reads as "nobody matched" rather than as the end of the window.
+    // A page straddling rank 500 can return a partial slice. Require whole pages within the window.
     if (exceedsWindow(input.page, input.per_page, LEADERBOARD_WINDOW)) {
       throw ctx.fail(
         'leaderboard_window_exceeded',
-        `page ${input.page} × per_page ${input.per_page} reaches past the ${LEADERBOARD_WINDOW} entries these endpoints rank; upstream would answer with an empty page and no error.`,
+        `page ${input.page} × per_page ${input.per_page} reaches past the ${LEADERBOARD_WINDOW} entries these endpoints rank.`,
       );
     }
 
@@ -248,6 +245,9 @@ export const inaturalistGetLeaderboard = tool('inaturalist_get_leaderboard', {
       params,
       ctx,
     );
+    const leadNotices = [limitNotice, radiusNotice, await taxonStatusNotice(input.taxon_id, ctx)]
+      .filter(Boolean)
+      .join(' ');
 
     // The baseline disclosure rides every path — the enrichment block declares
     // these three as required, and `ctx.enrich.truncated` below overwrites them
@@ -266,7 +266,7 @@ export const inaturalistGetLeaderboard = tool('inaturalist_get_leaderboard', {
       if (total > 0) {
         ctx.enrich.notice(
           [
-            clampNotice,
+            leadNotices,
             emptyPageNotice({ page: input.page, perPage: input.per_page, total, noun: 'people' }),
           ]
             .filter(Boolean)
@@ -278,26 +278,25 @@ export const inaturalistGetLeaderboard = tool('inaturalist_get_leaderboard', {
             ? 'Nobody has recorded observations matching those filters.'
             : 'Nobody has made identifications matching those filters.';
         const guidance = wideningGuidance(input, Object.keys(area.value).length > 0);
-        ctx.enrich.notice([clampNotice, lead, guidance].filter(Boolean).join(' '));
+        ctx.enrich.notice([leadNotices, lead, guidance].filter(Boolean).join(' '));
       }
       return { kind: input.kind, count_metric: countMetric, total_results: total, entries };
     }
 
-    const nextPageReachable = !exceedsWindow(input.page + 1, input.per_page, LEADERBOARD_WINDOW);
-    if (entries.length >= input.per_page && input.page * input.per_page < total) {
+    const end = input.page * input.per_page;
+    if (entries.length >= input.per_page && end < total) {
+      let guidance = `Raise page to reach further down the ranking, up to the ${LEADERBOARD_WINDOW}-entry ceiling these endpoints serve.`;
+      if (end === LEADERBOARD_WINDOW) {
+        guidance = `This page ends at the ${LEADERBOARD_WINDOW}-entry ceiling these endpoints serve, though ${total} people match. Narrow the area, date range, or taxon_id to rank a smaller field.`;
+      } else if (exceedsWindow(input.page + 1, input.per_page, LEADERBOARD_WINDOW)) {
+        guidance = `This page ends at rank ${end}. The next page would cross the ranking window. Request page 1 with per_page ${LEADERBOARD_WINDOW} for the remaining ranks within it.`;
+      }
       ctx.enrich.truncated({
         shown: entries.length,
         cap: input.per_page,
-        guidance: [
-          clampNotice,
-          nextPageReachable
-            ? `Raise page to reach further down the ranking, up to the ${LEADERBOARD_WINDOW}-entry ceiling these endpoints serve.`
-            : `This page ends at the ${LEADERBOARD_WINDOW}-entry ceiling these endpoints serve, though ${total} people match. Narrow the area, date range, or taxon_id to rank a smaller field.`,
-        ]
-          .filter(Boolean)
-          .join(' '),
+        guidance: [leadNotices, guidance].filter(Boolean).join(' '),
       });
-    } else if (clampNotice) ctx.enrich.notice(clampNotice);
+    } else if (leadNotices) ctx.enrich.notice(leadNotices);
 
     return { kind: input.kind, count_metric: countMetric, total_results: total, entries };
   },
