@@ -9,6 +9,7 @@ import { JsonRpcErrorCode } from '@cyanheads/mcp-ts-core/errors';
 import { radiusClampNotice } from '@/mcp-server/tools/limit-policy.js';
 import {
   annotationFilterNotice,
+  annotationMembershipNotice,
   areaInputShape,
   blankAsUnset,
   captiveCohortNotice,
@@ -61,7 +62,7 @@ export const inaturalistGetHistogram = tool('inaturalist_get_histogram', {
     ...areaInputShape,
     ...observerProjectInputShape,
     interval: blankAsUnset(z.enum(INTERVALS).default('month_of_year')).describe(
-      `Bucketing. month_of_year and week_of_year fold every year together into a seasonal curve. Absolute intervals default the selected date family's missing lower bound from its upper bound, otherwise today UTC: year/month subtract 100 calendar years, week 10 years, day one year, hour seven days. The start is disclosed; no upper bound is added. At most ${HISTOGRAM_BUCKET_CAP} buckets are returned, oldest first, with continuation guidance when cut.`,
+      `Bucketing. month_of_year and week_of_year fold every year together into a seasonal curve. Absolute intervals default the selected date family's missing lower bound from its upper bound, otherwise today UTC: year/month subtract 100 calendar years, week 10 years, day one year, hour seven days. The start is disclosed; no upper bound is added. At most ${HISTOGRAM_BUCKET_CAP} buckets are returned per call from bucket_offset, oldest first, with next_bucket_offset when more remain.`,
     ),
     date_field: blankAsUnset(z.enum(['observed', 'created']).default('observed')).describe(
       'Which date to bucket by: when the organism was observed, or when the record was uploaded.',
@@ -69,13 +70,24 @@ export const inaturalistGetHistogram = tool('inaturalist_get_histogram', {
     ...dateRangeInputShape,
     ...creationDateRangeInputShape,
     d1: dateRangeInputShape.d1.describe(
-      `Earliest observation date, YYYY-MM-DD. Inclusive. Must be on or before d2. For absolute observed-date intervals, a missing d1 is derived from d2 or today UTC and disclosed as window_start. Wide ranges can exceed the ${HISTOGRAM_BUCKET_CAP}-bucket cap; continuation names d1, or created_d1 for upload-date bucketing.`,
+      'Earliest observation date, YYYY-MM-DD. Inclusive. Must be on or before d2. For absolute observed-date intervals, a missing d1 is derived from d2 or today UTC and disclosed as window_start; pass that window_start explicitly as d1 alongside next_bucket_offset when continuing a truncated call.',
+    ),
+    created_d1: creationDateRangeInputShape.created_d1.describe(
+      'Earliest upload date, YYYY-MM-DD. Inclusive. Must be on or before created_d2. For absolute upload-date intervals (date_field "created"), a missing created_d1 is derived from created_d2 or today UTC and disclosed as window_start; pass that window_start explicitly as created_d1 alongside next_bucket_offset when continuing a truncated call.',
     ),
     quality_grade,
     captive,
     term_id,
     term_value_id,
     iconic_taxa,
+    bucket_offset: z
+      .number()
+      .int()
+      .min(0)
+      .default(0)
+      .describe(
+        `Zero-based index into the histogram window's ordered bucket sequence (up to ${HISTOGRAM_BUCKET_CAP} buckets returned per call). Pass the previous reply's next_bucket_offset with the same filters — and explicit d1 or created_d1 matching window_start when the start was generated — to continue without gaps or overlap. Past the end returns an empty buckets array with the window total.`,
+      ),
   }),
 
   output: z.object({
@@ -94,12 +106,18 @@ export const inaturalistGetHistogram = tool('inaturalist_get_histogram', {
           .describe('One histogram bucket.'),
       )
       .describe(
-        `Every bucket upstream returned, in order, including the zero ones — up to ${HISTOGRAM_BUCKET_CAP}, the first in upstream key order. See the truncated/shown/cap enrichment when more exist.`,
+        `Ordered slice of up to ${HISTOGRAM_BUCKET_CAP} buckets starting at bucket_offset, in upstream key order, including the zero ones. Empty when bucket_offset is at or past the returned bucket count, or when upstream returned no buckets. Follow next_bucket_offset when more remain.`,
       ),
     total: z
       .number()
       .describe(
-        'Observations in the upstream histogram window: sum of every returned bucket count, including buckets past the cap; not an all-time taxon count.',
+        'Observations in the upstream histogram window: sum of every returned bucket count across the full window, including buckets outside this slice; not an all-time taxon count.',
+      ),
+    next_bucket_offset: z
+      .number()
+      .nullable()
+      .describe(
+        'Pass as bucket_offset with the same filters (and explicit d1 or created_d1 matching window_start when the start was generated) to fetch the next slice of buckets. Null when no buckets remain after this slice.',
       ),
   }),
 
@@ -119,14 +137,16 @@ export const inaturalistGetHistogram = tool('inaturalist_get_histogram', {
       .describe('Effective cohort defaults, bucketed date family, and absolute window start.'),
     truncated: z
       .boolean()
-      .describe(`True when upstream returned more than ${HISTOGRAM_BUCKET_CAP} buckets.`),
+      .describe(
+        `True when upstream buckets remain after this ${HISTOGRAM_BUCKET_CAP}-bucket slice; next_bucket_offset continues the series.`,
+      ),
     shown: z.number().describe('How many buckets this response carries.'),
     cap: z.number().describe('The bucket cap that was applied.'),
     notice: z
       .string()
       .optional()
       .describe(
-        'Generated window start, taxon status, filter guidance and continuation when buckets are cut.',
+        'Generated window start, taxon status, filter guidance, next_bucket_offset continuation when buckets remain, or past-end bucket_offset guidance.',
       ),
   },
 
@@ -262,21 +282,25 @@ export const inaturalistGetHistogram = tool('inaturalist_get_histogram', {
       : undefined;
     const generatedStart = windowStart !== undefined && input[lowerField] === undefined;
 
+    const offset = input.bucket_offset;
     ctx.log.info('Building a phenology histogram', {
       interval: input.interval,
       hasTaxon: input.taxon_id !== undefined,
+      bucketOffset: offset,
     });
 
-    const allBuckets = await getINaturalistService().getHistogram(
+    const service = getINaturalistService();
+    const allBuckets = await service.getHistogram(
       windowStart !== undefined ? { ...params, [lowerField]: windowStart } : params,
       ctx,
     );
     const total = allBuckets.reduce((sum, bucket) => sum + bucket.count, 0);
-    const buckets = allBuckets.slice(0, HISTOGRAM_BUCKET_CAP);
-    const firstOmitted = allBuckets[HISTOGRAM_BUCKET_CAP];
+    const sliceEnd = offset + HISTOGRAM_BUCKET_CAP;
+    const buckets = allBuckets.slice(offset, sliceEnd);
+    const firstOmitted = allBuckets[sliceEnd];
 
     // Declared required, so written on every path — the truncated() call below
-    // overwrites these only where the cap actually bit.
+    // overwrites these only where further buckets remain after this slice.
     ctx.enrich({
       applied_filters: {
         quality_grade: input.quality_grade,
@@ -289,11 +313,17 @@ export const inaturalistGetHistogram = tool('inaturalist_get_histogram', {
       cap: HISTOGRAM_BUCKET_CAP,
     });
 
-    // `total` covers every bucket upstream returned, not just the shown window,
+    // `total` covers every bucket upstream returned, not just the shown slice,
     // so a genuinely empty answer is recognised even when the cap bites — and
-    // its notice replaces the truncation guidance, since narrowing the range
-    // would not help. The notice is written once, on whichever call applies.
+    // its notice replaces the truncation guidance, since continuing an all-zero
+    // window would not help. A past-end `bucket_offset` when `total > 0` names
+    // the returned bucket count rather than suggesting filter loosening.
     const radiusNotice = radiusClampNotice(area.radiusClamp, ctx, 'inaturalist_get_histogram');
+    const taxonNotice = await taxonStatusNotice(input.taxon_id, ctx);
+    const terms = input.term_id?.length
+      ? await service.getControlledTermsSupplemental(ctx)
+      : undefined;
+    const membershipNotice = annotationMembershipNotice(input, terms);
     const notice = [
       generatedStart && total === 0
         ? `Try ${windowStart === '0000-01-01' ? '' : `an earlier ${lowerField} or `}a seasonal interval (month_of_year or week_of_year).`
@@ -301,14 +331,19 @@ export const inaturalistGetHistogram = tool('inaturalist_get_histogram', {
       radiusNotice,
       emptyFilterNotice(input),
       annotationFilterNotice(input),
+      membershipNotice,
       generatedStart
         ? `Using generated ${lowerField}=${windowStart} as the histogram window start. total sums this window's upstream buckets, including any not shown.`
         : undefined,
       captiveCohortNotice(input),
-      await taxonStatusNotice(input.taxon_id, ctx),
+      taxonNotice,
       total === 0
-        ? zeroHitNotice(input, Object.keys(area.value).length > 0, generatedStart)
-        : undefined,
+        ? zeroHitNotice(input, Object.keys(area.value).length > 0, generatedStart, {
+            suppressAnnotationCheck: membershipNotice !== undefined,
+          })
+        : offset >= allBuckets.length
+          ? pastEndBucketNotice(offset, allBuckets.length, total)
+          : undefined,
     ]
       .filter(Boolean)
       .join(' ');
@@ -319,7 +354,15 @@ export const inaturalistGetHistogram = tool('inaturalist_get_histogram', {
         guidance: [
           notice,
           total !== 0
-            ? `Upstream returned ${allBuckets.length} buckets; only the first ${HISTOGRAM_BUCKET_CAP} are shown. ${continuationNotice(firstOmitted.key, input.interval, input.date_field, lowerField, windowStart)}`
+            ? sliceContinuationNotice({
+                allBucketsCount: allBuckets.length,
+                shownCount: buckets.length,
+                offset,
+                nextBucketOffset: sliceEnd,
+                firstOmittedKey: firstOmitted.key,
+                lowerField,
+                windowStart,
+              })
             : undefined,
         ]
           .filter(Boolean)
@@ -329,12 +372,17 @@ export const inaturalistGetHistogram = tool('inaturalist_get_histogram', {
       ctx.enrich.notice(notice);
     }
 
-    return { interval: input.interval, buckets, total };
+    return {
+      interval: input.interval,
+      buckets,
+      total,
+      next_bucket_offset: firstOmitted !== undefined ? sliceEnd : null,
+    };
   },
 
   format: (result) => {
     const lines: string[] = [
-      `**interval:** ${result.interval} · **total:** ${result.total} observations in the upstream window · ${result.buckets.length} buckets shown`,
+      `**interval:** ${result.interval} · **total:** ${result.total} observations in the upstream window · ${result.buckets.length} buckets shown · **next_bucket_offset:** ${result.next_bucket_offset ?? 'null'}`,
       '',
       '| key | count |',
       '|:--|--:|',
@@ -357,25 +405,43 @@ function subtractCalendarDate(value: string, years: number, days: number): strin
   return date.getUTCFullYear() < 0 ? '0000-01-01' : date.toISOString().slice(0, 10);
 }
 
-/** Date-only filters can overlap UTC or coarse buckets; never replace a previously returned count. */
-function continuationNotice(
-  key: string,
-  interval: (typeof INTERVALS)[number],
-  dateField: 'observed' | 'created',
-  lowerField: 'd1' | 'created_d1',
-  windowStart: string | undefined,
-): string {
-  const date =
-    interval === 'year'
-      ? `${key.slice(0, 4)}-01-01`
-      : interval === 'month'
-        ? `${key.slice(0, 7)}-01`
-        : key.slice(0, 10);
-  const conservative =
-    dateField === 'created' || interval === 'hour' ? subtractCalendarDate(date, 0, 1) : date;
-  const start =
-    windowStart !== undefined && conservative < windowStart ? windowStart : conservative;
-  return `To reach the first omitted bucket (${key}), repeat this call with ${lowerField}=${start}; retain all other filters and upper bounds. Date-only bounds can overlap earlier or partial boundary buckets: deduplicate keys, preserving counts from earlier responses rather than replacing or adding repeated counts. Boundary counts may be partial; this does not reconstruct complete bucket totals. Alternatively choose a coarser interval.`;
+/** Guidance for continuing a truncated bucket sequence in-process without shifting the query window. */
+function sliceContinuationNotice(args: {
+  allBucketsCount: number;
+  shownCount: number;
+  offset: number;
+  nextBucketOffset: number;
+  firstOmittedKey: string;
+  lowerField: 'd1' | 'created_d1';
+  windowStart: string | undefined;
+}): string {
+  const {
+    allBucketsCount,
+    shownCount,
+    offset,
+    nextBucketOffset,
+    firstOmittedKey,
+    lowerField,
+    windowStart,
+  } = args;
+  const shownSlice =
+    offset === 0
+      ? `only the first ${shownCount} are shown (buckets 1–${shownCount} of ${allBucketsCount})`
+      : `showing ${shownCount} buckets starting at bucket_offset ${offset} (buckets ${offset + 1}–${offset + shownCount} of ${allBucketsCount})`;
+  const pinWindow = windowStart !== undefined ? ` and ${lowerField}: "${windowStart}"` : '';
+  return `Upstream returned ${allBucketsCount} buckets; ${shownSlice}. To continue from the first omitted bucket (${firstOmittedKey}), repeat this call with bucket_offset: ${nextBucketOffset} (next_bucket_offset)${pinWindow}, retaining all other filters and upper bounds.`;
+}
+
+/** Guidance when `bucket_offset` sits at or beyond the returned bucket sequence of a non-empty window. */
+function pastEndBucketNotice(offset: number, allBucketsCount: number, total: number): string {
+  const noun = allBucketsCount === 1 ? 'bucket' : 'buckets';
+  const validRange =
+    allBucketsCount === 1 ? 'valid offset 0' : `valid offsets 0–${allBucketsCount - 1}`;
+  const remedy =
+    allBucketsCount === 1
+      ? 'bucket_offset: 0'
+      : `bucket_offset: 0 or a smaller offset below ${allBucketsCount}`;
+  return `bucket_offset ${offset} is past the end: upstream returned ${allBucketsCount} ${noun} (${validRange}; window total ${total}). Pass ${remedy} — the filters are not what emptied this slice.`;
 }
 
 /**
@@ -396,6 +462,7 @@ function zeroHitNotice(
     created_d1?: string | undefined;
     created_d2?: string | undefined;
     term_id?: readonly number[] | undefined;
+    term_value_id?: readonly number[] | undefined;
     iconic_taxa?: readonly string[] | undefined;
     user_id?: number | undefined;
     user_login?: string | undefined;
@@ -403,6 +470,7 @@ function zeroHitNotice(
   },
   hasArea: boolean,
   generatedStart: boolean,
+  options?: { suppressAnnotationCheck?: boolean },
 ): string {
   const where = hasArea ? ' in that area' : '';
   const hasTaxon = input.taxon_id !== undefined;
@@ -450,9 +518,11 @@ function zeroHitNotice(
     ...(input.project_id !== undefined
       ? ['Drop project_id or confirm the project with inaturalist_resolve_name type project.']
       : []),
-    ...(hasAnnotation
+    ...(hasAnnotation && !options?.suppressAnnotationCheck
       ? [
-          `Check that each term_value_id belongs to its term_id with inaturalist_list_reference topic controlled_terms${hasTaxon ? ' and taxon_id' : ''}, or drop the annotation filter.`,
+          input.term_value_id?.length
+            ? `Check that each term_value_id belongs to its term_id with inaturalist_list_reference topic controlled_terms${hasTaxon ? ' and taxon_id' : ''}, or drop the annotation filter.`
+            : `Check term_id with inaturalist_list_reference topic controlled_terms${hasTaxon ? ' and taxon_id' : ''}, or drop the annotation filter.`,
         ]
       : []),
     ...(iconic ? ['Drop iconic_taxa or choose another group.'] : []),

@@ -7,6 +7,7 @@
 
 import { z } from '@cyanheads/mcp-ts-core';
 import { JsonRpcErrorCode, McpError } from '@cyanheads/mcp-ts-core/errors';
+import { validateDefinitions } from '@cyanheads/mcp-ts-core/linter';
 import {
   createFetchMock,
   createMockContext,
@@ -156,7 +157,10 @@ describe('absolute date windows', () => {
     expect(notice).toContain('Captive and cultivated records');
     expect(notice).toContain('match the histogram window and other filters');
     expect(notice).toContain('the annotation filter and iconic_taxa Aves');
-    expect(notice).toContain('Check that each term_value_id');
+    expect(notice).toContain(
+      'Check term_id with inaturalist_list_reference topic controlled_terms, or drop the annotation filter.',
+    );
+    expect(notice).not.toContain('term_value_id');
     expect(notice).toContain('Drop iconic_taxa');
   });
 
@@ -691,6 +695,7 @@ describe('zero-hit notice', () => {
         { key: '2', count: 4 },
       ],
       total: 7,
+      next_bucket_offset: null,
     });
     expect(getEnrichment(ctx).applied_filters).toEqual({
       quality_grade: ['research'],
@@ -759,18 +764,163 @@ describe('bucket cap', () => {
     }));
   }
 
+  /**
+   * Builds the 33,134-hour contiguous UTC grid from the live Ontario Monarch
+   * `/v1/observations/histogram` response (`2021-01-29T03:00:00Z` through
+   * `2024-11-09T16:00:00Z`, window sum 6,303), including the 3,461-hour winter
+   * zero gap (`2023-11-18T16:00:00Z`..`2024-04-10T22:00:00Z`) that straddles the
+   * 25,000-bucket cut at `2023-12-06T18:00:00Z` / `2023-12-06T19:00:00Z`.
+   */
+  function monarchOntarioHourlyPayload(): Record<string, number> {
+    const startMs = Date.parse('2021-01-29T03:00:00Z');
+    const hour: Record<string, number> = {};
+    for (let i = 0; i < 33_134; i++) {
+      const key = new Date(startMs + i * 3_600_000).toISOString().replace('.000Z', 'Z');
+      hour[key] = i === 0 ? 4_985 : i === 24_565 ? 1 : i === 28_027 ? 1 : i === 33_133 ? 1_316 : 0;
+    }
+    return hour;
+  }
+
+  async function callWithSharedState(
+    sharedState: ReturnType<typeof createMockContext>['state'],
+    rawArgs: Record<string, unknown>,
+  ) {
+    const ctx = createMockContext({ errors: inaturalistGetHistogram.errors });
+    Object.assign(ctx, { state: sharedState });
+    const parsedInput = inaturalistGetHistogram.input.parse(rawArgs);
+    const rawOutput = await inaturalistGetHistogram.handler(parsedInput, ctx);
+    const output = inaturalistGetHistogram.output.parse(rawOutput);
+    const enrichment = getEnrichment(ctx);
+    const formatted = inaturalistGetHistogram.format?.(output) ?? [];
+    const text = formatted.map((block) => ('text' in block ? block.text : '')).join('\n');
+    return { output, enrichment, text };
+  }
+
+  it('walks a 33,134-bucket series cut inside a multi-month zero gap via next_bucket_offset with 0 extra upstream requests', async () => {
+    const hour = monarchOntarioHourlyPayload();
+    const expectedKeys = Object.keys(hour);
+    const http = createFetchMock([
+      {
+        match: (req) => {
+          const url = new URL(req.url);
+          return (
+            url.origin === 'https://api.inaturalist.org' &&
+            url.pathname === '/v1/observations/histogram'
+          );
+        },
+        respond: () => Response.json({ total_results: 33_134, results: { hour } }),
+      },
+      {
+        match: 'https://api.inaturalist.org/v1/taxa/48662',
+        respond: () =>
+          Response.json({ results: [{ id: 48662, name: 'Danaus plexippus', is_active: true }] }),
+      },
+      {
+        match: 'https://api.inaturalist.org/v1/controlled_terms',
+        respond: () =>
+          Response.json({
+            results: [
+              {
+                id: 1,
+                label: 'Life Stage',
+                multivalued: false,
+                values: [{ id: 6, label: 'Larva', blocking: false }],
+              },
+            ],
+          }),
+      },
+    ]);
+    vi.mocked(getINaturalistService).mockReturnValue(
+      new INaturalistService({
+        userAgent: 'inaturalist-mcp-server/test (+https://example.test)',
+        minRequestIntervalMs: 0,
+        maxConcurrentRequests: 4,
+        dailyRequestBudget: 1000,
+      }),
+    );
+    const sharedState = createMockContext().state;
+    http.install();
+    try {
+      const baseArgs = {
+        place_id: 31,
+        taxon_id: 48662,
+        interval: 'hour' as const,
+        d1: '2021-01-01',
+        d2: '2025-01-01',
+      };
+      const page1 = await callWithSharedState(sharedState, baseArgs);
+      const histogramCallsAfterPage1 = http.calls.filter(
+        (call) => new URL(call.request.url).pathname === '/v1/observations/histogram',
+      );
+      expect(histogramCallsAfterPage1).toHaveLength(1);
+      expect(
+        new URL(histogramCallsAfterPage1[0]!.request.url).searchParams.has('bucket_offset'),
+      ).toBe(false);
+
+      expect(page1.output).toMatchObject({
+        interval: 'hour',
+        total: 6_303,
+        next_bucket_offset: 25_000,
+      });
+      expect(page1.enrichment).toMatchObject({
+        truncated: true,
+        shown: 25_000,
+        cap: 25_000,
+      });
+      expect(page1.output.buckets).toHaveLength(25_000);
+      expect(page1.output.buckets.at(-1)).toEqual({ key: '2023-12-06T18:00:00Z', count: 0 });
+      const notice1 = String(page1.enrichment.notice);
+      expect(notice1).toContain('33134');
+      expect(notice1).toContain('only the first 25000 are shown (buckets 1–25000 of 33134)');
+      expect(notice1).toContain('2023-12-06T19:00:00Z');
+      expect(notice1).toContain('bucket_offset: 25000');
+      expect(notice1).toContain('d1: "2021-01-01"');
+      expect(page1.text).toContain('**next_bucket_offset:** 25000');
+
+      const callsBeforePage2 = http.calls.length;
+      const page2 = await callWithSharedState(sharedState, {
+        ...baseArgs,
+        bucket_offset: page1.output.next_bucket_offset!,
+      });
+      // Page 2 hits the 1-hour observations/histogram cache (and 6-hour taxa cache): 0 extra HTTP requests.
+      expect(http.calls.length - callsBeforePage2).toBe(0);
+
+      expect(page2.output).toMatchObject({
+        interval: 'hour',
+        total: 6_303,
+        next_bucket_offset: null,
+      });
+      expect(page2.enrichment).toMatchObject({
+        truncated: false,
+        shown: 8_134,
+        cap: 25_000,
+      });
+      expect(page2.enrichment.notice).toBeUndefined();
+      expect(page2.output.buckets[0]).toEqual({ key: '2023-12-06T19:00:00Z', count: 0 });
+      expect(page2.output.buckets.at(-1)).toEqual({ key: '2024-11-09T16:00:00Z', count: 1_316 });
+      expect(page2.text).toContain('**next_bucket_offset:** null');
+      expect(page2.text).toContain('8134 buckets shown');
+
+      const combined = [...page1.output.buckets, ...page2.output.buckets];
+      expect(combined.map((b) => b.key)).toEqual(expectedKeys);
+      expect(combined.reduce((sum, b) => sum + b.count, 0)).toBe(6_303);
+    } finally {
+      http.restore();
+    }
+  });
+
   it.each([
-    ['day', 'observed', '2018-06-13', '2018-06-13'],
-    ['day', 'created', '2018-06-13', '2018-06-12'],
-    ['hour', 'observed', '2022-11-07T16:00:00Z', '2022-11-06'],
-    ['hour', 'created', '2022-11-07T16:00:00Z', '2022-11-06'],
-    ['week', 'observed', '1979-02-19', '1979-02-19'],
-    ['week', 'created', '1979-02-19', '1979-02-18'],
-    ['month', 'observed', '2083-05', '2083-05-01'],
-    ['month', 'created', '2083-05-01', '2083-04-30'],
+    ['day', 'observed', '2018-06-13'],
+    ['day', 'created', '2018-06-13'],
+    ['hour', 'observed', '2022-11-07T16:00:00Z'],
+    ['hour', 'created', '2022-11-07T16:00:00Z'],
+    ['week', 'observed', '1979-02-19'],
+    ['week', 'created', '1979-02-19'],
+    ['month', 'observed', '2083-05'],
+    ['month', 'created', '2083-05-01'],
   ] as const)(
-    'continues %s/%s at the first omitted key %s without replacing boundary counts',
-    async (interval, date_field, omitted, start) => {
+    'continues %s/%s at the first omitted key %s via bucket_offset with no duplicate or partial boundary buckets',
+    async (interval, date_field, omitted) => {
       const all = Array.from({ length: 25_001 }, (_, i) => {
         let key: string;
         if (interval === 'month') {
@@ -788,7 +938,7 @@ describe('bucket cap', () => {
       fake.getHistogram.mockResolvedValue(all);
       const lower = date_field === 'created' ? 'created_d1' : 'd1';
       const upper = date_field === 'created' ? 'created_d2' : 'd2';
-      const result = await runToolContract(inaturalistGetHistogram, {
+      const baseArgs = {
         interval,
         date_field,
         [lower]: '0000-01-01',
@@ -797,61 +947,366 @@ describe('bucket cap', () => {
         project_id: 185897,
         term_id: [1],
         term_value_id: [6],
-      });
+      };
+      const result = await runToolContract(inaturalistGetHistogram, baseArgs);
       expect(result.isError).toBeFalsy();
       expect(result.structuredContent).toMatchObject({
         total: 25_007,
         shown: 25_000,
         cap: 25_000,
         truncated: true,
+        next_bucket_offset: 25_000,
       });
-      const text = JSON.stringify(result.content);
+      const text = (result.content ?? [])
+        .map((block) => ('text' in block ? block.text : ''))
+        .join('\n');
       const notice = String((result.structuredContent as { notice?: string }).notice);
       for (const value of [
+        'Upstream returned 25001 buckets',
+        'only the first 25000 are shown (buckets 1–25000 of 25001)',
         `first omitted bucket (${omitted})`,
-        `${lower}=${start}`,
-        'retain all other filters and upper bounds',
-        'deduplicate keys',
-        'preserving counts',
-        'partial',
+        'bucket_offset: 25000 (next_bucket_offset)',
+        `${lower}: "0000-01-01"`,
+        'retaining all other filters and upper bounds',
       ]) {
         expect(notice).toContain(value);
         expect(text).toContain(value);
       }
-      expect(notice).not.toContain(`${lower}=${omitted}T`);
+      expect(text).toContain('**next_bucket_offset:** 25000');
       expect(fake.getHistogram.mock.calls[0]?.[0]).toMatchObject({
         [lower]: '0000-01-01',
         [upper]: '2090-12-31',
         user_id: 1,
         project_id: 185897,
       });
+      expect(fake.getHistogram.mock.calls[0]?.[0]).not.toHaveProperty('bucket_offset');
 
-      // A second and final slice can repeat a boundary bucket with a partial count.
-      const previous = all[24_999]!;
-      fake.getHistogram.mockResolvedValue([
-        { key: previous.key, count: 0 },
-        { key: omitted, count: 7 },
-      ]);
+      // Continuation slice preserves full-window total and exact omitted bucket without boundary overlap.
       const next = await runToolContract(inaturalistGetHistogram, {
-        interval,
-        date_field,
-        [lower]: start,
-        [upper]: '2090-12-31',
-        user_id: 1,
-        project_id: 185897,
-        term_id: [1],
-        term_value_id: [6],
+        ...baseArgs,
+        bucket_offset: 25_000,
       });
+      expect(next.isError).toBeFalsy();
+      expect(fake.getHistogram.mock.calls[1]?.[0]).not.toHaveProperty('bucket_offset');
       expect(next.structuredContent).toMatchObject({
         truncated: false,
-        shown: 2,
-        total: 7,
-        buckets: [
-          { key: previous.key, count: 0 },
-          { key: omitted, count: 7 },
-        ],
+        shown: 1,
+        total: 25_007,
+        next_bucket_offset: null,
+        buckets: [{ key: omitted, count: 7 }],
       });
-      expect(JSON.stringify(next.content)).toContain(`| ${omitted} | 7 |`);
+      const nextText = JSON.stringify(next.content);
+      expect(nextText).toContain(`| ${omitted} | 7 |`);
+      expect(nextText).toContain('**next_bucket_offset:** null');
+    },
+  );
+
+  it.each(['observed', 'created'] as const)(
+    'pins a generated %s window_start across UTC midnight and hits the 1-hour cache with 0 extra upstream requests',
+    async (date_field) => {
+      vi.setSystemTime(new Date('2026-11-01T23:59:50Z'));
+      const lower = date_field === 'created' ? 'created_d1' : 'd1';
+      const rawHour: Record<string, number> = {};
+      const startMs = Date.parse('2023-01-01T00:00:00Z');
+      for (let i = 0; i < 25_005; i++) {
+        const key = new Date(startMs + i * 3_600_000).toISOString().replace('.000Z', 'Z');
+        rawHour[key] = i === 25_004 ? 9 : 1;
+      }
+      const http = createFetchMock([
+        {
+          match: (req) => {
+            const url = new URL(req.url);
+            return (
+              url.origin === 'https://api.inaturalist.org' &&
+              url.pathname === '/v1/observations/histogram'
+            );
+          },
+          respond: () => Response.json({ total_results: 25_005, results: { hour: rawHour } }),
+        },
+      ]);
+      vi.mocked(getINaturalistService).mockReturnValue(
+        new INaturalistService({
+          userAgent: 'inaturalist-mcp-server/test (+https://example.test)',
+          minRequestIntervalMs: 0,
+          maxConcurrentRequests: 4,
+          dailyRequestBudget: 1000,
+        }),
+      );
+      const sharedState = createMockContext().state;
+      http.install();
+      try {
+        const page1 = await callWithSharedState(sharedState, {
+          interval: 'hour',
+          date_field,
+          place_id: 31,
+        });
+        expect(http.calls).toHaveLength(1);
+        const url1 = new URL(http.calls[0]!.request.url);
+        expect(url1.searchParams.get(lower)).toBe('2026-10-25');
+        expect(url1.searchParams.has('bucket_offset')).toBe(false);
+        expect(page1.enrichment).toMatchObject({
+          applied_filters: { window_start: '2026-10-25' },
+          truncated: true,
+          shown: 25_000,
+          cap: 25_000,
+        });
+        const notice1 = String(page1.enrichment.notice);
+        expect(notice1).toContain(`generated ${lower}=2026-10-25`);
+        expect(notice1).toContain('bucket_offset: 25000 (next_bucket_offset)');
+        expect(notice1).toContain(`${lower}: "2026-10-25"`);
+
+        // Roll across UTC midnight (30 seconds later, still within the 3,600s cache TTL).
+        vi.advanceTimersByTime(30_000);
+        const page2 = await callWithSharedState(sharedState, {
+          interval: 'hour',
+          date_field,
+          place_id: 31,
+          [lower]: '2026-10-25',
+          bucket_offset: page1.output.next_bucket_offset!,
+        });
+        expect(http.calls).toHaveLength(1);
+        expect(page2.output).toMatchObject({
+          total: 25_013,
+          next_bucket_offset: null,
+        });
+        expect(page2.output.buckets).toHaveLength(5);
+        expect(page2.output.buckets.at(-1)?.count).toBe(9);
+        expect(page2.enrichment).toMatchObject({
+          applied_filters: { window_start: '2026-10-25' },
+          truncated: false,
+          shown: 5,
+          cap: 25_000,
+        });
+
+        // After the 1-hour cache TTL elapses, a fresh upstream fetch runs without bucket_offset on the wire.
+        vi.advanceTimersByTime(3_601_000);
+        await callWithSharedState(sharedState, {
+          interval: 'hour',
+          date_field,
+          place_id: 31,
+          [lower]: '2026-10-25',
+          bucket_offset: 25_000,
+        });
+        expect(http.calls).toHaveLength(2);
+        expect(new URL(http.calls[1]!.request.url).searchParams.has('bucket_offset')).toBe(false);
+      } finally {
+        http.restore();
+      }
+    },
+  );
+
+  it('walks 3 pages (>50,000 buckets) with an accurate middle-page slice notice and 1 upstream request', async () => {
+    const rawDay: Record<string, number> = {};
+    const startMs = Date.parse('1870-01-01T00:00:00Z');
+    for (let i = 0; i < 55_000; i++) {
+      const key = new Date(startMs + i * 86_400_000).toISOString().slice(0, 10);
+      rawDay[key] = 1;
+    }
+    const allKeys = Object.keys(rawDay);
+    const http = createFetchMock([
+      {
+        match: /api\.inaturalist\.org\/v1\/observations\/histogram\?/,
+        respond: () => Response.json({ total_results: 55_000, results: { day: rawDay } }),
+      },
+    ]);
+    vi.mocked(getINaturalistService).mockReturnValue(
+      new INaturalistService({
+        userAgent: 'inaturalist-mcp-server/test (+https://example.test)',
+        minRequestIntervalMs: 0,
+        maxConcurrentRequests: 4,
+        dailyRequestBudget: 1000,
+      }),
+    );
+    const sharedState = createMockContext().state;
+    http.install();
+    try {
+      const args = { interval: 'day' as const, d1: '1870-01-01', d2: '2025-01-01' };
+      const page1 = await callWithSharedState(sharedState, args);
+      expect(http.calls).toHaveLength(1);
+      expect(page1.output.next_bucket_offset).toBe(25_000);
+      expect(page1.enrichment.truncated).toBe(true);
+      expect(String(page1.enrichment.notice)).toContain(
+        'only the first 25000 are shown (buckets 1–25000 of 55000)',
+      );
+
+      // Middle page via shared state (0 extra requests) AND runToolContract (dual-surface verification).
+      const page2 = await callWithSharedState(sharedState, {
+        ...args,
+        bucket_offset: page1.output.next_bucket_offset!,
+      });
+      expect(http.calls).toHaveLength(1);
+      expect(page2.output).toMatchObject({
+        total: 55_000,
+        next_bucket_offset: 50_000,
+      });
+      expect(page2.enrichment).toMatchObject({
+        truncated: true,
+        shown: 25_000,
+        cap: 25_000,
+      });
+      const middleNotice = String(page2.enrichment.notice);
+      expect(middleNotice).toContain(
+        'Upstream returned 55000 buckets; showing 25000 buckets starting at bucket_offset 25000 (buckets 25001–50000 of 55000).',
+      );
+      expect(middleNotice).not.toContain('only the first 25000 are shown');
+      expect(middleNotice).toContain(`first omitted bucket (${allKeys[50_000]})`);
+      expect(middleNotice).toContain('bucket_offset: 50000 (next_bucket_offset)');
+      expect(middleNotice).toContain('d1: "1870-01-01"');
+      expect(page2.text).toContain('**next_bucket_offset:** 50000');
+
+      const page3 = await callWithSharedState(sharedState, {
+        ...args,
+        bucket_offset: page2.output.next_bucket_offset!,
+      });
+      expect(http.calls).toHaveLength(1);
+      expect(page3.output).toMatchObject({
+        total: 55_000,
+        next_bucket_offset: null,
+      });
+      expect(page3.enrichment).toMatchObject({
+        truncated: false,
+        shown: 5_000,
+        cap: 25_000,
+      });
+      expect(page3.enrichment.notice).toBeUndefined();
+      expect(page3.text).toContain('**next_bucket_offset:** null');
+
+      const walkedKeys = [
+        ...page1.output.buckets,
+        ...page2.output.buckets,
+        ...page3.output.buckets,
+      ].map((b) => b.key);
+      expect(walkedKeys).toEqual(allKeys);
+    } finally {
+      http.restore();
+    }
+  });
+
+  it.each([
+    {
+      label: 'seasonal month_of_year at exact end (offset === 12)',
+      args: { interval: 'month_of_year' as const, bucket_offset: 12 },
+      rows: Array.from({ length: 12 }, (_, i) => ({ key: String(i + 1), count: i + 1 })),
+      expectedTotal: 78,
+      expectedSnippet:
+        'bucket_offset 12 is past the end: upstream returned 12 buckets (valid offsets 0–11; window total 78). Pass bucket_offset: 0 or a smaller offset below 12 — the filters are not what emptied this slice.',
+    },
+    {
+      label: 'seasonal month_of_year past end (offset > 12)',
+      args: { interval: 'month_of_year' as const, bucket_offset: 25 },
+      rows: Array.from({ length: 12 }, (_, i) => ({ key: String(i + 1), count: i + 1 })),
+      expectedTotal: 78,
+      expectedSnippet:
+        'bucket_offset 25 is past the end: upstream returned 12 buckets (valid offsets 0–11; window total 78). Pass bucket_offset: 0 or a smaller offset below 12 — the filters are not what emptied this slice.',
+    },
+    {
+      label: 'absolute hour at exact end (offset === 25001)',
+      args: {
+        interval: 'hour' as const,
+        d1: '2021-01-01',
+        d2: '2025-01-01',
+        bucket_offset: 25_001,
+      },
+      rows: buckets(25_001),
+      expectedTotal: 25_001,
+      expectedSnippet:
+        'bucket_offset 25001 is past the end: upstream returned 25001 buckets (valid offsets 0–25000; window total 25001). Pass bucket_offset: 0 or a smaller offset below 25001 — the filters are not what emptied this slice.',
+    },
+    {
+      label: 'absolute hour beyond end (offset > 25001)',
+      args: {
+        interval: 'hour' as const,
+        d1: '2021-01-01',
+        d2: '2025-01-01',
+        bucket_offset: 40_000,
+      },
+      rows: buckets(25_001),
+      expectedTotal: 25_001,
+      expectedSnippet:
+        'bucket_offset 40000 is past the end: upstream returned 25001 buckets (valid offsets 0–25000; window total 25001). Pass bucket_offset: 0 or a smaller offset below 25001 — the filters are not what emptied this slice.',
+    },
+    {
+      label: 'single-bucket window at offset 1',
+      args: { interval: 'year' as const, d1: '2024-01-01', d2: '2024-12-31', bucket_offset: 1 },
+      rows: [{ key: '2024-01-01', count: 5 }],
+      expectedTotal: 5,
+      expectedSnippet:
+        'bucket_offset 1 is past the end: upstream returned 1 bucket (valid offset 0; window total 5). Pass bucket_offset: 0 — the filters are not what emptied this slice.',
+    },
+  ])(
+    'emits past-end guidance instead of zero-hit guidance when total > 0 ($label)',
+    async ({ args, rows, expectedTotal, expectedSnippet }) => {
+      fake.getHistogram.mockResolvedValue(rows);
+      const result = await runToolContract(inaturalistGetHistogram, args);
+      expect(result.isError).toBeFalsy();
+      expect(result.structuredContent).toMatchObject({
+        buckets: [],
+        total: expectedTotal,
+        shown: 0,
+        cap: 25_000,
+        truncated: false,
+        next_bucket_offset: null,
+        notice: expectedSnippet,
+      });
+      const text = JSON.stringify(result.content);
+      expect(text).toContain(expectedSnippet);
+      expect(text).toContain('0 buckets shown · **next_bucket_offset:** null');
+      expect(text).not.toContain('Every bucket is zero');
+    },
+  );
+
+  it.each([
+    {
+      args: { interval: 'month_of_year' as const, bucket_offset: 12 },
+      rows: Array.from({ length: 12 }, (_, i) => ({ key: String(i + 1), count: 0 })),
+    },
+    {
+      args: { interval: 'hour' as const, d1: '2021-01-01', bucket_offset: 100 },
+      rows: [],
+    },
+  ])(
+    'retains zero-hit guidance rather than past-end guidance when total === 0 at bucket_offset > 0 (%j)',
+    async ({ args, rows }) => {
+      fake.getHistogram.mockResolvedValue(rows);
+      const result = await runToolContract(inaturalistGetHistogram, args);
+      expect(result.isError).toBeFalsy();
+      expect(result.structuredContent).toMatchObject({
+        buckets: [],
+        total: 0,
+        shown: 0,
+        truncated: false,
+        next_bucket_offset: null,
+        notice: expect.stringContaining('Every bucket is zero'),
+      });
+      const text = JSON.stringify(result.content);
+      expect(text).toContain('Every bucket is zero');
+      expect(text).not.toContain('is past the end');
+    },
+  );
+
+  it.each([-1, 1.5, 'abc'])(
+    'rejects invalid bucket_offset %j at the schema before any upstream request',
+    async (badOffset) => {
+      const http = createFetchMock([]);
+      http.install();
+      try {
+        const result = await Reflect.apply(runToolContract, undefined, [
+          inaturalistGetHistogram,
+          { bucket_offset: badOffset },
+        ]);
+        expect(result.isError).toBe(true);
+        expect(result.structuredContent).toMatchObject({
+          error: {
+            code: JsonRpcErrorCode.InvalidParams,
+            data: { reason: 'invalid_arguments' },
+          },
+        });
+        expect(JSON.stringify(result.content)).toContain('bucket_offset');
+        expect(fake.getHistogram).not.toHaveBeenCalled();
+        expect(http.calls).toHaveLength(0);
+      } finally {
+        http.restore();
+      }
     },
   );
 
@@ -996,7 +1451,7 @@ describe('annotation and iconic-group filters', () => {
     expect(inaturalistGetHistogram.input.safeParse({ iconic_taxa: ['Birds'] }).success).toBe(false);
   });
 
-  it('names the annotation filter when it emptied every bucket, on both surfaces', async () => {
+  it('names the owning attribute and suppresses the generic pairing check when a cross-attribute pair emptied every bucket, on both surfaces', async () => {
     fake.getHistogram.mockResolvedValue(
       Array.from({ length: 12 }, (_, i) => ({ key: String(i + 1), count: 0 })),
     );
@@ -1010,7 +1465,7 @@ describe('annotation and iconic-group filters', () => {
 
     expect(result.isError).toBeFalsy();
     const expected =
-      'Every bucket is zero — no records of this taxon in that area match the annotation filter. Check that each term_value_id belongs to its term_id with inaturalist_list_reference topic controlled_terms and taxon_id, or drop the annotation filter. Confirm the taxon with inaturalist_resolve_name, widen the area, or add "needs_id" to quality_grade.';
+      'term_value_id 13 (Flowers) belongs to term_id 12 (Flowers and Fruits), which is not in term_id [1], so iNaturalist cannot match it. Add the owning attribute to term_id or remove the unowned term_value_id. Every bucket is zero — no records of this taxon in that area match the annotation filter. Confirm the taxon with inaturalist_resolve_name, widen the area, or add "needs_id" to quality_grade.';
     expect(result.structuredContent).toMatchObject({ total: 0, notice: expected });
     const text = (result.content ?? [])
       .map((block) => ('text' in block ? block.text : ''))
@@ -1032,7 +1487,7 @@ describe('annotation and iconic-group filters', () => {
     );
   });
 
-  it('keeps the date range as the finding and adds the annotation check when both were given', async () => {
+  it('keeps the date range as the finding and adds the term_id-only annotation check when both were given', async () => {
     fake.getHistogram.mockResolvedValue([{ key: '1', count: 0 }]);
     const ctx = createMockContext({ errors: inaturalistGetHistogram.errors });
 
@@ -1042,7 +1497,7 @@ describe('annotation and iconic-group filters', () => {
     );
 
     expect(getEnrichment(ctx).notice).toBe(
-      'Every bucket is zero — no records match the combined filters. The supplied observation-date d1/d2 2090-01-01…any end may narrow the intersection; widen or drop those bounds. Check that each term_value_id belongs to its term_id with inaturalist_list_reference topic controlled_terms, or drop the annotation filter. Relax quality_grade.',
+      'Every bucket is zero — no records match the combined filters. The supplied observation-date d1/d2 2090-01-01…any end may narrow the intersection; widen or drop those bounds. Check term_id with inaturalist_list_reference topic controlled_terms, or drop the annotation filter. Relax quality_grade.',
     );
   });
 
@@ -1051,6 +1506,24 @@ describe('annotation and iconic-group filters', () => {
       {
         match: /api\.inaturalist\.org\/v1\/observations\/histogram\?/,
         respond: () => Response.json({ results: { month_of_year: { '1': 721 } } }),
+      },
+      {
+        match: 'https://api.inaturalist.org/v1/taxa/48662',
+        respond: () => Response.json({ results: [{ id: 48662, is_active: true }] }),
+      },
+      {
+        match: 'https://api.inaturalist.org/v1/controlled_terms',
+        respond: () =>
+          Response.json({
+            results: [
+              {
+                id: 1,
+                label: 'Life Stage',
+                multivalued: false,
+                values: [{ id: 6, label: 'Larva', blocking: false }],
+              },
+            ],
+          }),
       },
     ]);
     vi.mocked(getINaturalistService).mockReturnValue(
@@ -1139,6 +1612,138 @@ describe('request URL without the annotation or iconic filters', () => {
       http.restore();
     }
   });
+
+  it('preserves every existing input transformation and bucket slice when bucket_offset is omitted', async () => {
+    const http = createFetchMock([
+      {
+        match: (req) => {
+          const url = new URL(req.url);
+          return (
+            url.origin === 'https://api.inaturalist.org' &&
+            url.pathname === '/v1/observations/histogram'
+          );
+        },
+        respond: () =>
+          Response.json({
+            results: {
+              day: { '2020-05-01': 2, '2020-05-02': 0, '2020-05-03': 5 },
+            },
+          }),
+      },
+      {
+        match: 'https://api.inaturalist.org/v1/taxa/48662',
+        respond: () =>
+          Response.json({ results: [{ id: 48662, name: 'Danaus plexippus', is_active: true }] }),
+      },
+      {
+        match: 'https://api.inaturalist.org/v1/controlled_terms',
+        respond: () =>
+          Response.json({
+            results: [
+              {
+                id: 1,
+                label: 'Life Stage',
+                multivalued: false,
+                values: [{ id: 6, label: 'Larva', blocking: false }],
+              },
+            ],
+          }),
+      },
+    ]);
+    vi.mocked(getINaturalistService).mockReturnValue(
+      new INaturalistService({
+        userAgent: 'inaturalist-mcp-server/test (+https://example.test)',
+        minRequestIntervalMs: 0,
+        maxConcurrentRequests: 4,
+        dailyRequestBudget: 1000,
+      }),
+    );
+    http.install();
+    try {
+      // Blank form fields (d1, created_d2, user_login, date_field) normalize to unset/defaults,
+      // quality_grade deduplicates in first-seen order, radius clamps to 20040, and d1 derives from d2.
+      const seasonalDefaults = inaturalistGetHistogram.input.parse({
+        interval: '',
+        date_field: '',
+        d1: '',
+        d2: '',
+        created_d1: '',
+        created_d2: '',
+        user_login: '',
+      });
+      expect(seasonalDefaults).toMatchObject({
+        interval: 'month_of_year',
+        date_field: 'observed',
+        d1: undefined,
+        d2: undefined,
+        created_d1: undefined,
+        created_d2: undefined,
+        user_login: undefined,
+      });
+
+      const result = await runToolContract(inaturalistGetHistogram, {
+        taxon_id: 48662,
+        lat: 47.6,
+        lng: -122.3,
+        radius: 20041,
+        user_id: 7,
+        user_login: '',
+        interval: 'day',
+        date_field: '',
+        d1: '',
+        d2: '2020-12-31',
+        created_d1: '2020-01-01',
+        created_d2: '',
+        quality_grade: ['needs_id', 'research', 'needs_id'],
+        captive: false,
+        term_id: [1],
+        term_value_id: [6],
+        iconic_taxa: ['Insecta'],
+      });
+
+      expect(result.isError).toBeFalsy();
+      expect(http.calls).toHaveLength(3);
+      const url = new URL(http.calls[0]!.request.url);
+      expect(url.searchParams.get('bucket_offset')).toBeNull();
+      expect(Object.fromEntries(url.searchParams)).toEqual({
+        captive: 'false',
+        created_d1: '2020-01-01',
+        d1: '2019-12-31',
+        d2: '2020-12-31',
+        date_field: 'observed',
+        iconic_taxa: 'Insecta',
+        interval: 'day',
+        lat: '47.6',
+        lng: '-122.3',
+        quality_grade: 'needs_id,research',
+        radius: '20040',
+        taxon_id: '48662',
+        term_id: '1',
+        term_value_id: '6',
+        user_id: '7',
+      });
+      expect(result.structuredContent).toMatchObject({
+        interval: 'day',
+        buckets: [
+          { key: '2020-05-01', count: 2 },
+          { key: '2020-05-02', count: 0 },
+          { key: '2020-05-03', count: 5 },
+        ],
+        total: 7,
+        truncated: false,
+        shown: 3,
+        cap: 25_000,
+        applied_filters: {
+          quality_grade: ['needs_id', 'research'],
+          captive: false,
+          date_field: 'observed',
+          window_start: '2019-12-31',
+        },
+      });
+    } finally {
+      http.restore();
+    }
+  });
 });
 
 describe('observer and project scope', () => {
@@ -1219,7 +1824,7 @@ describe('observer and project scope', () => {
 });
 
 describe('format()', () => {
-  it('renders the header line and a two-column markdown table', () => {
+  it('renders the header line with next_bucket_offset and a two-column markdown table', () => {
     const result = {
       interval: 'month_of_year' as const,
       buckets: [
@@ -1227,26 +1832,230 @@ describe('format()', () => {
         { key: '2', count: 5 },
       ],
       total: 5,
+      next_bucket_offset: null,
     };
     const [block] = inaturalistGetHistogram.format?.(result) ?? [];
     const text = block && 'text' in block ? block.text : '';
 
     expect(text).toContain(
-      '**interval:** month_of_year · **total:** 5 observations in the upstream window · 2 buckets shown',
+      '**interval:** month_of_year · **total:** 5 observations in the upstream window · 2 buckets shown · **next_bucket_offset:** null',
     );
     expect(text).toContain('| key | count |');
     expect(text).toContain('| 1 | 0 |');
     expect(text).toContain('| 2 | 5 |');
   });
 
-  it('renders an empty table when there are no buckets at all', () => {
-    const result = { interval: 'year' as const, buckets: [], total: 0 };
-    const [block] = inaturalistGetHistogram.format?.(result) ?? [];
-    const text = block && 'text' in block ? block.text : '';
+  it('renders numeric next_bucket_offset and an empty table when there are no buckets', () => {
+    const [emptyBlock] =
+      inaturalistGetHistogram.format?.({
+        interval: 'year',
+        buckets: [],
+        total: 0,
+        next_bucket_offset: null,
+      }) ?? [];
+    const emptyText = emptyBlock && 'text' in emptyBlock ? emptyBlock.text : '';
 
-    expect(text).toContain(
-      '**interval:** year · **total:** 0 observations in the upstream window · 0 buckets shown',
+    expect(emptyText).toContain(
+      '**interval:** year · **total:** 0 observations in the upstream window · 0 buckets shown · **next_bucket_offset:** null',
     );
-    expect(text).toContain('|:--|--:|');
+    expect(emptyText).toContain('|:--|--:|');
+
+    const [pagedBlock] =
+      inaturalistGetHistogram.format?.({
+        interval: 'hour',
+        buckets: [{ key: '2021-01-29T03:00:00Z', count: 1 }],
+        total: 6_303,
+        next_bucket_offset: 25_000,
+      }) ?? [];
+    const pagedText = pagedBlock && 'text' in pagedBlock ? pagedBlock.text : '';
+    expect(pagedText).toContain(
+      '**interval:** hour · **total:** 6303 observations in the upstream window · 1 buckets shown · **next_bucket_offset:** 25000',
+    );
+  });
+
+  it('passes MCP definition lint rules including format-parity with zero diagnostics', () => {
+    const report = validateDefinitions({ tools: [inaturalistGetHistogram] });
+    expect(report.errors).toEqual([]);
+    expect(report.warnings).toEqual([]);
+    expect(report.passed).toBe(true);
+  });
+});
+
+describe('working 0.4.0 valid listed annotation characterization', () => {
+  it('stays silent on valid listed pairs with non-zero buckets and retains generic pairing guidance when a valid pair returns 0', async () => {
+    fake.getHistogram.mockResolvedValueOnce([{ key: '6', count: 5_755 }]);
+    const hit = await runToolContract(inaturalistGetHistogram, {
+      place_id: 31,
+      taxon_id: 48662,
+      term_id: [1],
+      term_value_id: [6],
+    });
+    expect(hit.isError).toBeFalsy();
+    expect(hit.structuredContent).not.toHaveProperty('notice');
+
+    fake.getHistogram.mockResolvedValueOnce(
+      Array.from({ length: 12 }, (_, i) => ({ key: String(i + 1), count: 0 })),
+    );
+    const zeroValid = await runToolContract(inaturalistGetHistogram, {
+      place_id: 31,
+      taxon_id: 48662,
+      term_id: [12],
+      term_value_id: [13],
+    });
+    expect(zeroValid.isError).toBeFalsy();
+    const zeroText = (zeroValid.structuredContent as { notice?: string }).notice ?? '';
+    expect(zeroText).toContain(
+      'Check that each term_value_id belongs to its term_id with inaturalist_list_reference topic controlled_terms and taxon_id, or drop the annotation filter.',
+    );
+    expect(JSON.stringify(zeroValid.content)).toContain(
+      'Check that each term_value_id belongs to its term_id with inaturalist_list_reference topic controlled_terms and taxon_id',
+    );
+  });
+});
+
+describe('issue #82 & fold-in — histogram annotation membership notices and term_id-only zero-hit check', () => {
+  it('omits term_value_id from zero-hit guidance when term_id was supplied alone (fold-in) and names parent 17 on [1]+[18]', async () => {
+    const http = createFetchMock([
+      {
+        match: (req) =>
+          new URL(req.url).origin === 'https://api.inaturalist.org' &&
+          new URL(req.url).pathname === '/v1/observations/histogram',
+        respond: () =>
+          Response.json({
+            results: {
+              month_of_year: Object.fromEntries(
+                Array.from({ length: 12 }, (_, i) => [String(i + 1), 0]),
+              ),
+            },
+          }),
+      },
+      {
+        match: 'https://api.inaturalist.org/v1/taxa/48662',
+        respond: () => Response.json({ results: [{ id: 48662, is_active: true }] }),
+      },
+      {
+        match: 'https://api.inaturalist.org/v1/controlled_terms',
+        respond: () =>
+          Response.json({
+            results: [
+              {
+                id: 1,
+                label: 'Life Stage',
+                multivalued: false,
+                values: [{ id: 6, label: 'Larva', blocking: false }],
+              },
+              {
+                id: 12,
+                label: 'Flowers and Fruits',
+                multivalued: true,
+                values: [{ id: 13, label: 'Flowers', blocking: false }],
+              },
+              {
+                id: 17,
+                label: 'Alive or Dead',
+                multivalued: false,
+                values: [{ id: 18, label: 'Alive', blocking: false }],
+              },
+            ],
+          }),
+      },
+    ]);
+    vi.mocked(getINaturalistService).mockReturnValue(
+      new INaturalistService({
+        userAgent: 'inaturalist-mcp-server/test (+https://example.test)',
+        minRequestIntervalMs: 0,
+        maxConcurrentRequests: 1,
+        dailyRequestBudget: 1000,
+      }),
+    );
+    http.install();
+    try {
+      const termOnly = await runToolContract(inaturalistGetHistogram, {
+        taxon_id: 48662,
+        term_id: [12],
+      });
+      expect(termOnly.isError).toBeFalsy();
+      const termOnlyNotice = (termOnly.structuredContent as { notice?: string }).notice ?? '';
+      expect(termOnlyNotice).toContain(
+        'Check term_id with inaturalist_list_reference topic controlled_terms and taxon_id, or drop the annotation filter.',
+      );
+      expect(termOnlyNotice).not.toContain('term_value_id');
+      expect(JSON.stringify(termOnly.content)).not.toContain('term_value_id');
+
+      const mismatch = await runToolContract(inaturalistGetHistogram, {
+        place_id: 31,
+        taxon_id: 48662,
+        term_id: [1],
+        term_value_id: [18],
+      });
+      expect(mismatch.isError).toBeFalsy();
+      const mismatchNotice = (mismatch.structuredContent as { notice?: string }).notice ?? '';
+      expect(mismatchNotice).toContain('18 (Alive)');
+      expect(mismatchNotice).toContain('17 (Alive or Dead)');
+      expect(mismatchNotice).not.toContain('Check that each term_value_id belongs to its term_id');
+      expect(JSON.stringify(mismatch.content)).toContain('17 (Alive or Dead)');
+    } finally {
+      http.restore();
+    }
+  });
+
+  it('composes membership, unlisted, and unchecked notices with truncated slice continuation and past-end bucket_offset (#83), and skips supplemental calls on primary failure', async () => {
+    const oversized = Array.from({ length: 25_001 }, (_, i) => ({
+      key: new Date(Date.UTC(1950, 0, i + 1)).toISOString().slice(0, 10),
+      count: 1,
+    }));
+    fake.getHistogram.mockResolvedValue(oversized);
+    const truncatedUnlisted = await runToolContract(inaturalistGetHistogram, {
+      interval: 'day',
+      d1: '1950-01-01',
+      term_id: [1, 999],
+    });
+    expect(truncatedUnlisted.isError).toBeFalsy();
+    const truncNotice = (truncatedUnlisted.structuredContent as { notice?: string }).notice ?? '';
+    expect(truncNotice).toContain('Multiple annotation values match any one annotation');
+    expect(truncNotice).toContain('term_id 999 is unlisted in controlled_terms');
+    expect(truncNotice).toContain('bucket_offset: 25000 (next_bucket_offset)');
+    expect(JSON.stringify(truncatedUnlisted.content)).toContain(
+      'term_id 999 is unlisted in controlled_terms',
+    );
+
+    fake.getHistogram.mockResolvedValue([{ key: '1', count: 5 }]);
+    const pastEndWithMismatch = await runToolContract(inaturalistGetHistogram, {
+      term_id: [1],
+      term_value_id: [6, 18],
+      bucket_offset: 12,
+    });
+    expect(pastEndWithMismatch.isError).toBeFalsy();
+    const pastEndNotice =
+      (pastEndWithMismatch.structuredContent as { notice?: string }).notice ?? '';
+    expect(pastEndNotice).toContain('18 (Alive)');
+    expect(pastEndNotice).toContain('bucket_offset 12 is past the end');
+
+    fake.getControlledTermsSupplemental.mockResolvedValue(undefined);
+    fake.getHistogram.mockResolvedValue([{ key: '1', count: 0 }]);
+    const uncheckedZero = await runToolContract(inaturalistGetHistogram, {
+      term_id: [1],
+      term_value_id: [18],
+    });
+    const uncheckedNotice = (uncheckedZero.structuredContent as { notice?: string }).notice ?? '';
+    expect(uncheckedNotice).toContain(
+      'Annotation IDs (term_id and term_value_id) were not checked against controlled_terms',
+    );
+    expect(uncheckedNotice).not.toContain('Check that each term_value_id belongs to its term_id');
+    expect(JSON.stringify(uncheckedZero.content)).toContain('not checked against controlled_terms');
+
+    fake.getControlledTermsSupplemental.mockClear();
+    fake.getHistogram.mockRejectedValueOnce(
+      new McpError(JsonRpcErrorCode.ValidationError, 'Unknown place', {
+        reason: 'unknown_place_id',
+        retryable: false,
+      }),
+    );
+    const failed = await runToolContract(inaturalistGetHistogram, {
+      place_id: 99999999,
+      term_id: [1],
+    });
+    expect(failed.isError).toBe(true);
+    expect(fake.getControlledTermsSupplemental).not.toHaveBeenCalled();
   });
 });
