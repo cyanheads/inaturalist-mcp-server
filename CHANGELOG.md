@@ -2,6 +2,10 @@
 
 All notable changes to this project. Each entry links to its full per-version file in [changelog/](changelog/).
 
+## [0.4.1](changelog/0.4.x/0.4.1.md) — 2026-12-15
+
+FIFO supplemental pacing with post-query annotation checks, in-process histogram bucket slicing, opt-in observation place_ids, blank_query validation, and retired-taxon and accuracy notices.
+
 ## [0.4.0](changelog/0.4.x/0.4.0.md) — 2026-12-14 · ⚠️ Breaking
 
 Observation search returns whole pages of up to 200 sightings and can match every taxon in an identification pair.
