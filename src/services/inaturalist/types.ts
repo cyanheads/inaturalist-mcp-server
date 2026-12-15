@@ -117,6 +117,8 @@ export type RawObservation = {
   place_guess?: string | null;
   location?: string | null;
   public_positional_accuracy?: number | null;
+  /** Public containing place IDs indexed upstream; `[]` when the record has no public location. */
+  place_ids?: number[] | null;
   obscured?: boolean;
   geoprivacy?: string | null;
   taxon_geoprivacy?: string | null;
@@ -159,16 +161,16 @@ export type RawPlace = {
 };
 
 export type RawControlledValue = {
-  id?: number;
-  label?: string | null;
-  blocking?: boolean;
+  id?: number | undefined;
+  label?: string | null | undefined;
+  blocking?: boolean | null | undefined;
 };
 
 export type RawControlledTerm = {
-  id?: number;
-  label?: string | null;
-  multivalued?: boolean;
-  values?: RawControlledValue[] | null;
+  id?: number | undefined;
+  label?: string | null | undefined;
+  multivalued?: boolean | null | undefined;
+  values?: RawControlledValue[] | null | undefined;
 };
 
 export type RawPopularFieldValue = {
@@ -359,6 +361,8 @@ export type ProjectedObservation = {
   photos?: ProjectedPhoto[];
   annotations?: ProjectedAnnotation[];
   sounds?: ProjectedSound[];
+  /** Upstream public containing place IDs when `"place_ids"` was included (`[]` when none). */
+  place_ids?: number[];
   identifications?: ProjectedIdentification[];
   identifications_total?: number;
   identifications_shown?: number;
@@ -540,4 +544,4 @@ export type ResolvedCandidate = {
 
 /** Which embedded arrays a caller asked an observation projection to carry. */
 export type ObservationExpansion =
-  'photos' | 'annotations' | 'sounds' | 'identifications' | 'comments';
+  'photos' | 'annotations' | 'sounds' | 'place_ids' | 'identifications' | 'comments';

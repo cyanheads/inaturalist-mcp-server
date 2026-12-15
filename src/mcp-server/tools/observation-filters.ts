@@ -15,6 +15,7 @@
 import { z } from '@cyanheads/mcp-ts-core';
 import { clampLimits, LIMIT_CAPS } from '@/mcp-server/tools/limit-policy.js';
 import type { QueryParams } from '@/services/inaturalist/inaturalist-service.js';
+import type { ControlledTerm } from '@/services/inaturalist/types.js';
 import {
   CONSERVATION_STATUS_CODES,
   ICONIC_TAXA,
@@ -64,6 +65,9 @@ const observedOnDate = z
  */
 export const blankAsUnset = <T extends z.ZodType>(schema: T) =>
   z.preprocess((value) => (value === '' ? undefined : value), schema);
+
+/** Matches queries carrying at least one Unicode letter or number for zero-hit guidance. */
+export const HAS_ALPHANUMERIC = /[\p{L}\p{N}]/u;
 
 /** The upstream result window: `page × per_page` past this answers HTTP 403. */
 export const RESULT_WINDOW = 10_000;
@@ -216,6 +220,113 @@ export function annotationFilterNotice(input: {
 }): string | undefined {
   if (new Set(input.term_id).size <= 1 && new Set(input.term_value_id).size <= 1) return;
   return 'Multiple annotation values match any one annotation whose attribute is in term_id and whose value is in term_value_id when supplied; these are membership sets, not positional pairs or a requirement to match both annotations.';
+}
+
+function joinList(items: readonly string[]): string {
+  const last = items.at(-1);
+  if (last === undefined) return '';
+  if (items.length === 1) return last;
+  if (items.length === 2) return `${items[0]} and ${last}`;
+  return `${items.slice(0, -1).join(', ')}, and ${last}`;
+}
+
+const SAFE_TERM_LABEL = /^[A-Za-z0-9 /-]+$/;
+
+function formatTermRef(id: number, label: string | null | undefined): string {
+  return label && SAFE_TERM_LABEL.test(label) ? `${id} (${label})` : String(id);
+}
+
+/**
+ * Post-query check of supplied annotation IDs against the 24-hour cached
+ * `/controlled_terms` vocabulary. Upstream silently drops values outside the
+ * requested attributes and unknown IDs, while omitting real indexed pairs
+ * (such as `22|62`) from `/controlled_terms`, so findings are disclosed as a
+ * notice rather than rejected before I/O.
+ */
+export function annotationMembershipNotice(
+  input: {
+    term_id?: readonly number[] | undefined;
+    term_value_id?: readonly number[] | undefined;
+  },
+  terms: readonly ControlledTerm[] | undefined,
+): string | undefined {
+  if (!input.term_id?.length) return;
+  if (terms === undefined) {
+    const checkedFields = input.term_value_id?.length ? 'term_id and term_value_id' : 'term_id';
+    return `Annotation IDs (${checkedFields}) were not checked against controlled_terms; check them with inaturalist_list_reference topic controlled_terms if results look unexpected.`;
+  }
+
+  const requestedTermIds = new Set(input.term_id);
+  const termIds = [...requestedTermIds];
+  const valueIds = [...new Set(input.term_value_id ?? [])];
+
+  const knownTermIds = new Set<number>();
+  const valueLabelById = new Map<number, string | null>();
+  const ownersByValueId = new Map<number, ControlledTerm[]>();
+  for (const term of terms) {
+    knownTermIds.add(term.id);
+    for (const value of term.values) {
+      if (
+        !valueLabelById.has(value.id) ||
+        (valueLabelById.get(value.id) === null && value.label !== null)
+      ) {
+        valueLabelById.set(value.id, value.label);
+      }
+      const owners = ownersByValueId.get(value.id);
+      if (owners) {
+        if (!owners.some((owner) => owner.id === term.id)) owners.push(term);
+      } else {
+        ownersByValueId.set(value.id, [term]);
+      }
+    }
+  }
+
+  const unowned = valueIds.flatMap((valueId) => {
+    const owners = ownersByValueId.get(valueId);
+    if (!owners || owners.some((owner) => requestedTermIds.has(owner.id))) return [];
+    return [
+      {
+        value: formatTermRef(valueId, valueLabelById.get(valueId)),
+        owners: owners.map((owner) => formatTermRef(owner.id, owner.label)),
+      },
+    ];
+  });
+
+  const unlistedTermIds = termIds.filter((id) => !knownTermIds.has(id));
+  const unlistedValueIds = valueIds.filter((id) => !ownersByValueId.has(id));
+
+  const notices: string[] = [];
+  const [firstUnowned, ...moreUnowned] = unowned;
+  if (firstUnowned !== undefined && moreUnowned.length === 0) {
+    const qualifier =
+      firstUnowned.owners.length === 1
+        ? 'which is not'
+        : firstUnowned.owners.length === 2
+          ? 'neither of which is'
+          : 'none of which is';
+    notices.push(
+      `term_value_id ${firstUnowned.value} belongs to term_id ${joinList(firstUnowned.owners)}, ${qualifier} in term_id [${termIds.join(', ')}], so iNaturalist cannot match it. Add the owning attribute to term_id or remove the unowned term_value_id.`,
+    );
+  } else if (firstUnowned !== undefined) {
+    const clauses = unowned.map(
+      (entry) => `term_value_id ${entry.value} belongs to term_id ${joinList(entry.owners)}`,
+    );
+    notices.push(
+      `${clauses.join('; ')}; none of those attributes is in term_id [${termIds.join(', ')}], so iNaturalist cannot match them. Add the owning attribute to term_id or remove the unowned term_value_id.`,
+    );
+  }
+
+  if (unlistedTermIds.length > 0 || unlistedValueIds.length > 0) {
+    const parts: string[] = [];
+    if (unlistedTermIds.length > 0) parts.push(`term_id ${unlistedTermIds.join(', ')}`);
+    if (unlistedValueIds.length > 0) parts.push(`term_value_id ${unlistedValueIds.join(', ')}`);
+    const verb = unlistedTermIds.length + unlistedValueIds.length === 1 ? 'is' : 'are';
+    notices.push(
+      `${parts.join(' and ')} ${verb} unlisted in controlled_terms; iNaturalist still ran the query because unlisted annotations can match records (check published IDs with inaturalist_list_reference topic controlled_terms).`,
+    );
+  }
+
+  return notices.length > 0 ? notices.join(' ') : undefined;
 }
 
 /** The two defaults that most determine what an answer means, plus the annotation pair. */
@@ -663,10 +774,11 @@ export function wideningGuidance(
     captive?: boolean | undefined;
   },
   hasArea: boolean,
+  options?: { suppressAnnotationCheck?: boolean },
 ): string | undefined {
   const observerKey = input.user_id !== undefined ? 'user_id' : 'user_login';
   const forTaxon = input.taxon_id !== undefined ? ' and taxon_id' : '';
-  const options = [
+  const wideningOptions = [
     ...optionalFilterGuidance(input),
     ...(input.d1 !== undefined || input.d2 !== undefined ? ['widen or drop d1/d2'] : []),
     ...(hasArea ? ['widen the area'] : []),
@@ -685,7 +797,7 @@ export function wideningGuidance(
     ...(input.project_id !== undefined
       ? ['drop project_id or confirm it with inaturalist_resolve_name']
       : []),
-    ...(input.term_id?.length
+    ...(input.term_id?.length && !options?.suppressAnnotationCheck
       ? [
           input.term_value_id?.length
             ? `check the term_id/term_value_id pairing with inaturalist_list_reference topic controlled_terms${forTaxon}`
@@ -697,7 +809,7 @@ export function wideningGuidance(
       ? []
       : ['set quality_grade to include "needs_id"']),
   ];
-  return optionsSentence(options);
+  return optionsSentence(wideningOptions);
 }
 
 /** Joins lower-case remedies into one sentence, "A, B, or C." Undefined when there are none. */

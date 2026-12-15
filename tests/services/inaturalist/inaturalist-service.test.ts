@@ -11,7 +11,10 @@ import { JsonRpcErrorCode, McpError } from '@cyanheads/mcp-ts-core/errors';
 import { createFetchMock, createMockContext } from '@cyanheads/mcp-ts-core/testing';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { Endpoint, QueryParams } from '@/services/inaturalist/inaturalist-service.js';
-import { INaturalistService } from '@/services/inaturalist/inaturalist-service.js';
+import {
+  INaturalistService,
+  isNumericTaxonQuery,
+} from '@/services/inaturalist/inaturalist-service.js';
 import {
   rawControlledTerm,
   rawObservation,
@@ -422,6 +425,7 @@ describe('supplemental taxon status', () => {
     vi.useFakeTimers();
     const http = createFetchMock([
       { match: /observations/, respond: () => Response.json({ results: [] }) },
+      { match: profile, respond: () => Response.json({ results: [record] }) },
     ]);
     http.install();
     try {
@@ -432,10 +436,388 @@ describe('supplemental taxon status', () => {
       await vi.advanceTimersByTimeAsync(100);
       const primary = service.searchObservations({}, new Set(), ctx);
       await vi.advanceTimersByTimeAsync(1000);
-      expect(await followup).toEqual({});
       await primary;
       expect(http.calls).toHaveLength(2);
       expect(http.calls[1]!.request.url).toBe('https://api.inaturalist.org/v1/observations');
+      await vi.advanceTimersByTimeAsync(1100);
+      expect(await followup).toEqual(status);
+      expect(http.calls).toHaveLength(3);
+      expect(http.calls[2]!.request.url).toBe(profile);
+    } finally {
+      http.restore();
+    }
+  });
+
+  it('resolves three parallel active taxon status checks in strict FIFO order', async () => {
+    vi.useFakeTimers();
+    const t0 = Date.now();
+    const starts: Array<{ url: string; at: number }> = [];
+    const delayed = (body: unknown) =>
+      new Promise<Response>((resolve) => {
+        setTimeout(() => resolve(Response.json(body)), 300);
+      });
+    const http = createFetchMock([
+      {
+        match: /\/observations\/species_counts\?/,
+        respond: (req) => {
+          starts.push({ url: req.url, at: Date.now() - t0 });
+          return delayed({ total_results: 0, results: [] });
+        },
+      },
+      {
+        match: /\/v1\/taxa\/(48662|12727|47219)$/,
+        respond: (req) => {
+          starts.push({ url: req.url, at: Date.now() - t0 });
+          const id = Number(new URL(req.url).pathname.split('/').at(-1));
+          return delayed({
+            results: [rawTaxon({ id, is_active: true, current_synonymous_taxon_ids: null })],
+          });
+        },
+      },
+    ]);
+    http.install();
+    try {
+      const service = newService({ minRequestIntervalMs: 1100, maxConcurrentRequests: 4 });
+      const ctx = createMockContext();
+      const ids = [48662, 12727, 47219] as const;
+      const run = Promise.all(
+        ids.map(async (id) => {
+          await service.getSpeciesCounts({ taxon_id: id, place_id: 46, page: 1, per_page: 1 }, ctx);
+          return service.getTaxonLifecycle(id, ctx);
+        }),
+      );
+      await vi.advanceTimersByTimeAsync(6000);
+      expect(await run).toEqual([{ is_active: true }, { is_active: true }, { is_active: true }]);
+      expect(http.calls).toHaveLength(6);
+      expect(starts.slice(3)).toEqual([
+        { url: 'https://api.inaturalist.org/v1/taxa/48662', at: 3300 },
+        { url: 'https://api.inaturalist.org/v1/taxa/12727', at: 4400 },
+        { url: 'https://api.inaturalist.org/v1/taxa/47219', at: 5500 },
+      ]);
+    } finally {
+      http.restore();
+    }
+  });
+
+  it('resolves staggered calls 500 ms apart after the second primary jumps ahead', async () => {
+    vi.useFakeTimers();
+    const delayed = (body: unknown) =>
+      new Promise<Response>((resolve) => {
+        setTimeout(() => resolve(Response.json(body)), 300);
+      });
+    const http = createFetchMock([
+      {
+        match: /\/observations\/species_counts\?/,
+        respond: () => delayed({ total_results: 0, results: [] }),
+      },
+      {
+        match: profile,
+        respond: () => delayed({ results: [record] }),
+      },
+      {
+        match: 'https://api.inaturalist.org/v1/taxa/48662',
+        respond: () =>
+          delayed({
+            results: [rawTaxon({ id: 48662, is_active: true, current_synonymous_taxon_ids: null })],
+          }),
+      },
+    ]);
+    http.install();
+    try {
+      const service = newService({ minRequestIntervalMs: 1100, maxConcurrentRequests: 4 });
+      const ctx = createMockContext();
+      const first = (async () => {
+        await service.getSpeciesCounts({ taxon_id: 5112, place_id: 46, page: 1, per_page: 1 }, ctx);
+        return service.getTaxonLifecycle(5112, ctx);
+      })();
+      await vi.advanceTimersByTimeAsync(500);
+      const second = (async () => {
+        await service.getSpeciesCounts(
+          { taxon_id: 48662, place_id: 46, page: 1, per_page: 1 },
+          ctx,
+        );
+        return service.getTaxonLifecycle(48662, ctx);
+      })();
+      await vi.advanceTimersByTimeAsync(3500);
+      expect(await Promise.all([first, second])).toEqual([status, { is_active: true }]);
+      expect(http.calls.map((c) => new URL(c.request.url).pathname)).toEqual([
+        '/v1/observations/species_counts',
+        '/v1/observations/species_counts',
+        '/v1/taxa/5112',
+        '/v1/taxa/48662',
+      ]);
+    } finally {
+      http.restore();
+    }
+  });
+
+  it('re-reads the cache after waiting and hands the open start window to the next FIFO waiter', async () => {
+    vi.useFakeTimers();
+    const active48662 = rawTaxon({
+      id: 48662,
+      is_active: true,
+      current_synonymous_taxon_ids: null,
+    });
+    const http = createFetchMock([
+      { match: /observations/, respond: () => Response.json({ results: [] }) },
+      { match: profile, respond: () => Response.json({ results: [record] }) },
+      {
+        match: 'https://api.inaturalist.org/v1/taxa/48662',
+        respond: () => Response.json({ results: [active48662] }),
+      },
+    ]);
+    http.install();
+    try {
+      const service = newService({ minRequestIntervalMs: 1100, maxConcurrentRequests: 4 });
+      const ctx = createMockContext();
+      await service.searchObservations({}, new Set(), ctx);
+      const wait5112 = service.getTaxonLifecycle(5112, ctx);
+      const wait48662 = service.getTaxonLifecycle(48662, ctx);
+      await vi.advanceTimersByTimeAsync(100);
+      // Primary getTaxon claims the 1100 ms window and warms 5112 in ctx.state.
+      const primaryProfile = service.getTaxon(5112, ctx);
+      await vi.advanceTimersByTimeAsync(1000);
+      await primaryProfile;
+      // At the 2200 ms window, 5112 hits the warmed cache (0 extra requests) and hands 2200 ms straight to 48662.
+      await vi.advanceTimersByTimeAsync(1100);
+      expect(await Promise.all([wait5112, wait48662])).toEqual([status, { is_active: true }]);
+      expect(http.calls.map((c) => c.request.url)).toEqual([
+        'https://api.inaturalist.org/v1/observations',
+        profile,
+        'https://api.inaturalist.org/v1/taxa/48662',
+      ]);
+    } finally {
+      http.restore();
+    }
+  });
+
+  it.each([
+    ['zero spacing', 0, 50],
+    ['fetch slower than spacing', 1100, 1500],
+  ] as const)(
+    'coalesces concurrent same-tenant uncached lookups under %s',
+    async (_case, minRequestIntervalMs, fetchDelayMs) => {
+      vi.useFakeTimers();
+      const http = createFetchMock([
+        {
+          match: profile,
+          respond: () =>
+            new Promise<Response>((resolve) => {
+              setTimeout(() => resolve(Response.json({ results: [record] })), fetchDelayMs);
+            }),
+        },
+      ]);
+      http.install();
+      try {
+        const service = newService({ minRequestIntervalMs, maxConcurrentRequests: 4 });
+        const ctx1 = createMockContext({ tenantId: 'tenant-a' });
+        const ctx2 = { ...createMockContext({ tenantId: 'tenant-a' }), state: ctx1.state };
+        const pending = Promise.all([
+          service.getTaxonLifecycle(5112, ctx1),
+          service.getTaxonLifecycle(5112, ctx2),
+        ]);
+        await vi.advanceTimersByTimeAsync(fetchDelayMs + minRequestIntervalMs + 100);
+        expect(await pending).toEqual([status, status]);
+        expect(http.calls).toHaveLength(1);
+        // The single fetch also warmed the 6-hour profile cache.
+        expect(await service.getTaxon(5112, ctx1)).toMatchObject({ id: 5112, is_active: false });
+        expect(http.calls).toHaveLength(1);
+      } finally {
+        http.restore();
+      }
+    },
+  );
+
+  it('isolates one caller aborting from a coalesced sibling waiter', async () => {
+    vi.useFakeTimers();
+    const http = createFetchMock([
+      {
+        match: profile,
+        respond: () =>
+          new Promise<Response>((resolve) => {
+            setTimeout(() => resolve(Response.json({ results: [record] })), 600);
+          }),
+      },
+    ]);
+    http.install();
+    try {
+      const service = newService({ minRequestIntervalMs: 1100 });
+      const abortA = new AbortController();
+      const abortB = new AbortController();
+      const ctxA = createMockContext({ tenantId: 'shared', signal: abortA.signal });
+      const ctxB = {
+        ...createMockContext({ tenantId: 'shared', signal: abortB.signal }),
+        state: ctxA.state,
+      };
+
+      const callA = expect(service.getTaxonLifecycle(5112, ctxA)).rejects.toMatchObject({
+        name: 'AbortError',
+      });
+      const callB = service.getTaxonLifecycle(5112, ctxB);
+      await vi.advanceTimersByTimeAsync(100);
+      expect(http.calls).toHaveLength(1);
+      abortA.abort();
+      await callA;
+      expect(http.calls[0]!.request.signal.aborted).toBe(false);
+
+      await vi.advanceTimersByTimeAsync(600);
+      expect(await callB).toEqual(status);
+      expect(http.calls).toHaveLength(1);
+    } finally {
+      http.restore();
+    }
+  });
+
+  it('evicts the shared in-flight entry before aborting and wakes the next FIFO waiter when all waiters cancel', async () => {
+    vi.useFakeTimers();
+    let reentrantCallDuringAbort: Promise<unknown> | undefined;
+    let firstFetchSeen = false;
+    const active48662 = rawTaxon({
+      id: 48662,
+      is_active: true,
+      current_synonymous_taxon_ids: null,
+    });
+    const http = createFetchMock([
+      { match: /observations/, respond: () => Response.json({ results: [] }) },
+      {
+        match: profile,
+        respond: (req) => {
+          if (!firstFetchSeen) {
+            firstFetchSeen = true;
+            return new Promise<Response>((resolve) => {
+              req.signal.addEventListener(
+                'abort',
+                () => {
+                  reentrantCallDuringAbort = service.getTaxonLifecycle(5112, freshCtx);
+                },
+                { once: true },
+              );
+              setTimeout(() => resolve(Response.json({ results: [record] })), 800);
+            });
+          }
+          return Response.json({ results: [record] });
+        },
+      },
+      {
+        match: 'https://api.inaturalist.org/v1/taxa/48662',
+        respond: () => Response.json({ results: [active48662] }),
+      },
+    ]);
+    const service = newService({ minRequestIntervalMs: 1100 });
+    const freshCtx = createMockContext({ tenantId: 'shared' });
+    http.install();
+    try {
+      // Phase 1: queued entry cancelled while waiting in FIFO queue wakes the next waiter.
+      const qAbort1 = new AbortController();
+      const qAbort2 = new AbortController();
+      const qCtx1 = {
+        ...createMockContext({ tenantId: 'shared', signal: qAbort1.signal }),
+        state: freshCtx.state,
+      };
+      const qCtx2 = {
+        ...createMockContext({ tenantId: 'shared', signal: qAbort2.signal }),
+        state: freshCtx.state,
+      };
+      await service.searchObservations({}, new Set(), freshCtx);
+      const q1 = expect(service.getTaxonLifecycle(5112, qCtx1)).rejects.toMatchObject({
+        name: 'AbortError',
+      });
+      const q2 = expect(service.getTaxonLifecycle(5112, qCtx2)).rejects.toMatchObject({
+        name: 'AbortError',
+      });
+      const nextWaiter = service.getTaxonLifecycle(48662, freshCtx);
+      await vi.advanceTimersByTimeAsync(200);
+      qAbort1.abort();
+      qAbort2.abort();
+      await Promise.all([q1, q2]);
+      await vi.advanceTimersByTimeAsync(900);
+      expect(await nextWaiter).toEqual({ is_active: true });
+
+      // Phase 2: in-flight HTTP entry cancelled by last waiter evicts map entry BEFORE controller.abort().
+      await vi.advanceTimersByTimeAsync(1100);
+      const fAbort = new AbortController();
+      const fCtx = {
+        ...createMockContext({ tenantId: 'shared', signal: fAbort.signal }),
+        state: freshCtx.state,
+      };
+      const inFlight = expect(service.getTaxonLifecycle(5112, fCtx)).rejects.toMatchObject({
+        name: 'AbortError',
+      });
+      await vi.advanceTimersByTimeAsync(100);
+      expect(firstFetchSeen).toBe(true);
+      fAbort.abort();
+      await inFlight;
+      expect(reentrantCallDuringAbort).toBeDefined();
+      await vi.advanceTimersByTimeAsync(1100);
+      expect(await reentrantCallDuringAbort).toEqual(status);
+    } finally {
+      http.restore();
+    }
+  });
+
+  it('times out an earlier 55 s cutoff caller without cancelling a coalesced waiter with remaining budget', async () => {
+    vi.useFakeTimers();
+    const http = createFetchMock([
+      {
+        match: profile,
+        respond: () =>
+          new Promise<Response>((resolve) => {
+            setTimeout(() => resolve(Response.json({ results: [record] })), 1800);
+          }),
+      },
+    ]);
+    http.install();
+    try {
+      const service = newService({ minRequestIntervalMs: 1100 });
+      const nearCutoffCtx = createMockContext({ tenantId: 'shared' });
+      await vi.advanceTimersByTimeAsync(54_000);
+      const freshBudgetCtx = {
+        ...createMockContext({ tenantId: 'shared' }),
+        state: nearCutoffCtx.state,
+      };
+
+      const shortCall = service.getTaxonLifecycle(5112, nearCutoffCtx);
+      const fullCall = service.getTaxonLifecycle(5112, freshBudgetCtx);
+
+      await vi.advanceTimersByTimeAsync(1000);
+      expect(await shortCall).toEqual({});
+      expect(http.calls).toHaveLength(1);
+      expect(http.calls[0]!.request.signal.aborted).toBe(false);
+
+      await vi.advanceTimersByTimeAsync(900);
+      expect(await fullCall).toEqual(status);
+      expect(http.calls).toHaveLength(1);
+    } finally {
+      http.restore();
+    }
+  });
+
+  it('waits across pacing when slots are held by sleeping primaries that drain before nextStartAt', async () => {
+    vi.useFakeTimers();
+    const delayed = (body: unknown) =>
+      new Promise<Response>((resolve) => {
+        setTimeout(() => resolve(Response.json(body)), 300);
+      });
+    const http = createFetchMock([
+      { match: /observations/, respond: () => delayed({ results: [] }) },
+      { match: profile, respond: () => delayed({ results: [record] }) },
+    ]);
+    http.install();
+    try {
+      const service = newService({ minRequestIntervalMs: 1100, maxConcurrentRequests: 2 });
+      const ctx = createMockContext();
+      const p1 = (async () => {
+        await service.searchObservations({}, new Set(), ctx);
+        // At t=300, p2 (1100 ms) and p3 (2200 ms) hold both slots, but drain by 2500 ms < 3300 ms.
+        return service.getTaxonLifecycle(5112, ctx);
+      })();
+      const p2 = service.searchObservations({}, new Set(), ctx);
+      const p3 = service.searchObservations({}, new Set(), ctx);
+
+      await vi.advanceTimersByTimeAsync(3700);
+      await Promise.all([p2, p3]);
+      expect(await p1).toEqual(status);
+      expect(http.calls).toHaveLength(4);
     } finally {
       http.restore();
     }
@@ -521,6 +903,247 @@ describe('supplemental taxon status', () => {
       if (phase === 'pacing') controller.abort();
       await result;
       expect(http.calls).toHaveLength(1);
+    } finally {
+      http.restore();
+    }
+  });
+
+  it('degrades to unknown status without caching when the daily budget is already spent', async () => {
+    const http = createFetchMock([
+      { match: /observations/, respond: () => Response.json({ results: [] }) },
+      { match: profile, respond: () => Response.json({ results: [record] }) },
+    ]);
+    http.install();
+    try {
+      const limited = newService({ dailyRequestBudget: 1 });
+      const ctx = createMockContext();
+      await limited.searchObservations({}, new Set(), ctx);
+      expect(await limited.getTaxonLifecycle(5112, ctx)).toEqual({});
+      expect(http.calls).toHaveLength(1);
+      // The degraded miss did not write a negative entry into ctx.state.
+      expect(await newService().getTaxonLifecycle(5112, ctx)).toEqual(status);
+      expect(http.calls).toHaveLength(2);
+    } finally {
+      http.restore();
+    }
+  });
+
+  it('keeps cached taxon status isolated across tenants', async () => {
+    const http = createFetchMock([
+      { match: profile, respond: () => Response.json({ results: [record] }) },
+    ]);
+    http.install();
+    try {
+      const service = newService();
+      const tenantA = createMockContext({ tenantId: 'tenant-a' });
+      const tenantB = createMockContext({ tenantId: 'tenant-b' });
+      expect(await service.getTaxonLifecycle(5112, tenantA)).toEqual(status);
+      expect(await service.getTaxonLifecycle(5112, tenantB)).toEqual(status);
+      expect(http.calls).toHaveLength(2);
+    } finally {
+      http.restore();
+    }
+  });
+});
+
+describe('supplemental controlled terms and search reuse', () => {
+  const endpointUrl = 'https://api.inaturalist.org/v1/controlled_terms';
+
+  it.each(['primary', 'supplemental'] as const)(
+    'shares the 24-hour controlled_terms cache with %s requested first',
+    async (first) => {
+      vi.useFakeTimers();
+      const http = createFetchMock([
+        {
+          match: endpointUrl,
+          respond: () => Response.json({ results: [rawControlledTerm()] }),
+        },
+      ]);
+      http.install();
+      try {
+        const service = newService();
+        const ctx = createMockContext();
+        if (first === 'primary') {
+          const primary = await service.getControlledTerms(ctx);
+          expect(primary).toHaveLength(1);
+        }
+        const supplemental = await service.getControlledTermsSupplemental(ctx);
+        expect(supplemental).toEqual([
+          {
+            id: 1,
+            label: 'Life Stage',
+            multivalued: false,
+            values: [
+              { id: 2, label: 'Adult', blocking: false },
+              { id: 6, label: 'Larva', blocking: false },
+            ],
+          },
+        ]);
+        const primaryAfter = await service.getControlledTerms(ctx);
+        expect(primaryAfter).toEqual(supplemental);
+        expect(http.calls).toHaveLength(1);
+
+        // Expires after 24 hours (86,400,000 ms).
+        await vi.advanceTimersByTimeAsync(86_400_001);
+        const nextCtx = { ...createMockContext(), state: ctx.state };
+        expect(await service.getControlledTermsSupplemental(nextCtx)).toEqual(supplemental);
+        expect(http.calls).toHaveLength(2);
+      } finally {
+        http.restore();
+      }
+    },
+  );
+
+  it('refuses to warm the 24-hour cache on malformed controlled_terms payloads and recovers once upstream heals', async () => {
+    let valid = false;
+    const http = createFetchMock([
+      {
+        match: endpointUrl,
+        respond: () =>
+          valid
+            ? Response.json({ results: [rawControlledTerm()] })
+            : Response.json({ results: [{ id: 'not-an-int', values: 'broken' }] }),
+      },
+    ]);
+    http.install();
+    try {
+      const service = newService();
+      const ctx = createMockContext();
+      expect(await service.getControlledTermsSupplemental(ctx)).toBeUndefined();
+      expect(http.calls).toHaveLength(1);
+
+      valid = true;
+      const healed = await service.getControlledTermsSupplemental(ctx);
+      expect(healed?.[0]?.id).toBe(1);
+      expect(http.calls).toHaveLength(2);
+
+      // Now warmed in ctx.state: third call makes 0 requests.
+      expect(await service.getControlledTerms(ctx)).toEqual(healed);
+      expect(http.calls).toHaveLength(2);
+    } finally {
+      http.restore();
+    }
+  });
+
+  it('yields an occupied slot and degrades 5xx, HTML, invalid JSON, and budget exhaustion without negative caching', async () => {
+    const pending = Promise.withResolvers<Response>();
+    const started = Promise.withResolvers<void>();
+    let mode: '500' | 'html' | 'badjson' | 'ok' = '500';
+    const http = createFetchMock([
+      {
+        once: true,
+        match: /\/observations\?/,
+        respond: () => {
+          started.resolve();
+          return pending.promise;
+        },
+      },
+      {
+        match: endpointUrl,
+        respond: () => {
+          if (mode === '500') return new Response('upstream fault', { status: 500 });
+          if (mode === 'html') return new Response('<!DOCTYPE html><html>maintenance</html>');
+          if (mode === 'badjson') return new Response('{broken');
+          return Response.json({ results: [rawControlledTerm()] });
+        },
+      },
+    ]);
+    http.install();
+    try {
+      const service = newService({ maxConcurrentRequests: 1, dailyRequestBudget: 4 });
+      const ctx = createMockContext();
+      const primary = service.searchObservations({ place_id: 31 }, new Set(), ctx);
+      await started.promise;
+      // Occupied slot yields immediately without spending budget or making a second request.
+      expect(await service.getControlledTermsSupplemental(ctx)).toBeUndefined();
+      expect(http.calls).toHaveLength(1);
+      pending.resolve(Response.json({ results: [] }));
+      await primary;
+
+      expect(await service.getControlledTermsSupplemental(ctx)).toBeUndefined();
+      mode = 'html';
+      expect(await service.getControlledTermsSupplemental(ctx)).toBeUndefined();
+      mode = 'badjson';
+      expect(await service.getControlledTermsSupplemental(ctx)).toBeUndefined();
+      // Daily budget of 4 is now spent (1 primary + 3 unretried supplemental attempts): degrades cleanly.
+      mode = 'ok';
+      expect(await service.getControlledTermsSupplemental(ctx)).toBeUndefined();
+      expect(http.calls).toHaveLength(4);
+
+      // None of the degraded misses poisoned ctx.state: a fresh service instance fetches and caches cleanly.
+      const recovered = await newService().getControlledTermsSupplemental(ctx);
+      expect(recovered?.[0]?.id).toBe(1);
+      expect(http.calls).toHaveLength(5);
+    } finally {
+      http.restore();
+    }
+  });
+
+  it.each(['pacing', 'fetch'] as const)(
+    'propagates ctx.signal cancellation during %s',
+    async (phase) => {
+      vi.useFakeTimers();
+      const controller = new AbortController();
+      const http = createFetchMock([
+        { match: /\/observations/, respond: () => Response.json({ results: [] }) },
+        {
+          match: endpointUrl,
+          respond: () => {
+            controller.abort();
+            throw controller.signal.reason;
+          },
+        },
+      ]);
+      http.install();
+      try {
+        const service = newService({ minRequestIntervalMs: 1100 });
+        const ctx = createMockContext({ signal: controller.signal });
+        if (phase === 'pacing') await service.searchObservations({}, new Set(), ctx);
+        const pending = expect(service.getControlledTermsSupplemental(ctx)).rejects.toMatchObject({
+          name: 'AbortError',
+        });
+        await vi.advanceTimersByTimeAsync(0);
+        if (phase === 'pacing') controller.abort();
+        await pending;
+        expect(http.calls).toHaveLength(1);
+      } finally {
+        http.restore();
+      }
+    },
+  );
+
+  it('returns controlledTerms from searchObservations only when include contains annotations', async () => {
+    const http = createFetchMock([
+      {
+        match: /\/observations/,
+        respond: () => Response.json({ total_results: 1, results: [rawObservation({ id: 1 })] }),
+      },
+      {
+        match: endpointUrl,
+        respond: () => Response.json({ results: [rawControlledTerm()] }),
+      },
+    ]);
+    http.install();
+    try {
+      const service = newService();
+      const ctx = createMockContext();
+      const withoutAnnotations = await service.searchObservations({}, new Set(), ctx);
+      expect(withoutAnnotations).not.toHaveProperty('controlledTerms');
+      expect(http.calls).toHaveLength(1);
+
+      const withAnnotations = await service.searchObservations({}, new Set(['annotations']), ctx);
+      expect(withAnnotations.controlledTerms).toHaveLength(1);
+      expect(withAnnotations.observations[0]?.annotations?.[0]).toMatchObject({
+        attribute: 'Life Stage',
+        value: 'Larva',
+      });
+      expect(http.calls).toHaveLength(3);
+
+      // Warmed cache serves subsequent supplemental check with 0 extra HTTP requests.
+      expect(await service.getControlledTermsSupplemental(ctx)).toEqual(
+        withAnnotations.controlledTerms,
+      );
+      expect(http.calls).toHaveLength(3);
     } finally {
       http.restore();
     }
@@ -1331,4 +1954,93 @@ describe('name resolution field mapping', () => {
       http.restore();
     }
   });
+
+  it('recognizes positive decimal taxon IDs in isNumericTaxonQuery', () => {
+    for (const id of ['1', '7', '48662', '999999999']) {
+      expect(isNumericTaxonQuery(id)).toBe(true);
+    }
+  });
+
+  it('rejects whitespace, zero, negative, leading-zero, padded, hex, and scientific strings in isNumericTaxonQuery and routes explicit pages to /taxa', async () => {
+    for (const nonId of [
+      '',
+      ' ',
+      '\t',
+      '\u00a0',
+      '0',
+      '-1',
+      '+48662',
+      '048662',
+      ' 48662 ',
+      '0x10',
+      '1e3',
+      '48662.0',
+    ]) {
+      expect(isNumericTaxonQuery(nonId)).toBe(false);
+    }
+
+    const http = createFetchMock([
+      {
+        match: (req) => new URL(req.url).origin === 'https://api.inaturalist.org',
+        respond: () => Response.json({ total_results: 0, results: [] }),
+      },
+    ]);
+    http.install();
+    try {
+      const service = newService();
+      const ctx = createMockContext();
+      for (const q of ['048662', ' 48662 ', '0', '-1']) {
+        await service.autocompleteTaxa({ q, limit: 10, page: 1 }, ctx);
+      }
+      expect(http.calls).toHaveLength(4);
+      for (const call of http.calls) {
+        const url = new URL(call.request.url);
+        expect(url.pathname).toBe('/v1/taxa');
+        expect(url.searchParams.get('page')).toBe('1');
+        expect(url.searchParams.get('order_by')).toBe('id');
+        expect(url.searchParams.get('order')).toBe('asc');
+      }
+    } finally {
+      http.restore();
+    }
+  });
+});
+
+describe('isNumericTaxonQuery timing', () => {
+  const SIZES = [5_000, 10_000, 20_000, 40_000, 80_000, 160_000, 320_000];
+  const SIZE_CPU_BOUND_MICROS = 2_000_000;
+  const NO_WALL_CLOCK_TIMEOUT = 0;
+  const shapes = [
+    { build: (size: number) => '9'.repeat(size), expected: true },
+    { build: (size: number) => '!'.repeat(size), expected: false },
+    {
+      build: (size: number) => `${'§1 x'.repeat(Math.ceil(size / 4)).slice(0, size)}\ny`,
+      expected: false,
+    },
+    {
+      build: (size: number) => '  \r\n'.repeat(Math.ceil(size / 4)).slice(0, size),
+      expected: false,
+    },
+  ];
+
+  it.each(shapes.map((entry, index) => ({ ...entry, index })))(
+    'bounds work across doubling input sizes, shape $index',
+    ({ build, expected }) => {
+      const timings: number[] = [];
+      for (const size of SIZES) {
+        const value = build(size);
+        isNumericTaxonQuery(value);
+        const start = process.threadCpuUsage();
+        for (let run = 0; run < 200; run++) {
+          expect(isNumericTaxonQuery(value)).toBe(expected);
+        }
+        const cpu = process.threadCpuUsage(start);
+        const micros = cpu.user + cpu.system;
+        expect(micros).toBeLessThan(SIZE_CPU_BOUND_MICROS);
+        timings.push(micros);
+      }
+      expect(timings.at(-1)! / Math.max(timings[0]!, 50)).toBeLessThan(256);
+    },
+    NO_WALL_CLOCK_TIMEOUT,
+  );
 });

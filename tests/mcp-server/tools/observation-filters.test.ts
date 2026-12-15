@@ -8,6 +8,7 @@ import { z } from '@cyanheads/mcp-ts-core';
 import { describe, expect, it } from 'vitest';
 import {
   annotationFilterNotice,
+  annotationMembershipNotice,
   areaInputShape,
   blankAsUnset,
   captiveCohortNotice,
@@ -26,6 +27,7 @@ import {
   userActivityInputShape,
   wideningGuidance,
 } from '@/mcp-server/tools/observation-filters.js';
+import { DEFAULT_CONTROLLED_TERMS } from '../../helpers/fake-inaturalist-service.js';
 
 describe('blankAsUnset optional enums', () => {
   it('preserves the complete advertised inner schema including defaults', () => {
@@ -627,5 +629,223 @@ describe('exceedsWindow', () => {
   it('is true one past the window boundary', () => {
     expect(exceedsWindow(501, 20, 10_000)).toBe(true);
     expect(exceedsWindow(1, 10_001, 10_000)).toBe(true);
+  });
+});
+
+describe('working 0.4.0 annotation filter characterization', () => {
+  it('forwards unlisted and cross-attribute positive integers through resolveAnnotation without rejecting', () => {
+    expect(resolveAnnotation({ term_id: [22], term_value_id: [62] })).toEqual({
+      ok: true,
+      value: { term_id: [22], term_value_id: [62] },
+    });
+    expect(resolveAnnotation({ term_id: [1], term_value_id: [18] })).toEqual({
+      ok: true,
+      value: { term_id: [1], term_value_id: [18] },
+    });
+    expect(resolveAnnotation({ term_id: [1, 999] })).toEqual({
+      ok: true,
+      value: { term_id: [1, 999] },
+    });
+    expect(emptyFilterNotice({ term_id: [], term_value_id: [] })).toBe(
+      'term_id, term_value_id were empty and ignored; omit empty filters to search without those restrictions.',
+    );
+    expect(annotationFilterNotice({ term_id: [1], term_value_id: [6, 18] })).toContain(
+      'membership sets, not positional pairs',
+    );
+  });
+});
+
+describe('annotationMembershipNotice', () => {
+  it('returns undefined when term_id is omitted or empty, even when controlled terms are unavailable', () => {
+    expect(annotationMembershipNotice({}, undefined)).toBeUndefined();
+    expect(annotationMembershipNotice({ term_id: [] }, undefined)).toBeUndefined();
+    expect(annotationMembershipNotice({}, DEFAULT_CONTROLLED_TERMS)).toBeUndefined();
+    expect(
+      annotationMembershipNotice({ term_id: [], term_value_id: [] }, DEFAULT_CONTROLLED_TERMS),
+    ).toBeUndefined();
+  });
+
+  it('discloses an unavailable controlled_terms check while naming only supplied annotation fields', () => {
+    const termOnly = annotationMembershipNotice({ term_id: [1] }, undefined);
+    expect(termOnly).toBe(
+      'Annotation IDs (term_id) were not checked against controlled_terms; check them with inaturalist_list_reference topic controlled_terms if results look unexpected.',
+    );
+    expect(termOnly).not.toContain('term_value_id');
+
+    const withValues = annotationMembershipNotice({ term_id: [1], term_value_id: [18] }, undefined);
+    expect(withValues).toBe(
+      'Annotation IDs (term_id and term_value_id) were not checked against controlled_terms; check them with inaturalist_list_reference topic controlled_terms if results look unexpected.',
+    );
+  });
+
+  it.each([
+    { term_id: [1] },
+    { term_id: [1], term_value_id: [] },
+    { term_id: [1], term_value_id: [6] },
+    { term_id: [9], term_value_id: [20] },
+    { term_id: [17], term_value_id: [20] },
+    { term_id: [9, 17], term_value_id: [20] },
+    { term_id: [1, 17], term_value_id: [6, 18] },
+  ])('returns undefined for valid listed inputs: %j', (input) => {
+    expect(annotationMembershipNotice(input, DEFAULT_CONTROLLED_TERMS)).toBeUndefined();
+  });
+
+  it('names unowned values and every owning parent attribute, including shared value 20 under 17 and 9', () => {
+    const single = annotationMembershipNotice(
+      { term_id: [1], term_value_id: [18] },
+      DEFAULT_CONTROLLED_TERMS,
+    );
+    expect(single).toBe(
+      'term_value_id 18 (Alive) belongs to term_id 17 (Alive or Dead), which is not in term_id [1], so iNaturalist cannot match it. Add the owning attribute to term_id or remove the unowned term_value_id.',
+    );
+
+    const partialUnion = annotationMembershipNotice(
+      { term_id: [1], term_value_id: [6, 18] },
+      DEFAULT_CONTROLLED_TERMS,
+    );
+    expect(partialUnion).toBe(single);
+
+    const sharedValue = annotationMembershipNotice(
+      { term_id: [1], term_value_id: [20] },
+      DEFAULT_CONTROLLED_TERMS,
+    );
+    expect(sharedValue).toBe(
+      'term_value_id 20 (Cannot Be Determined) belongs to term_id 17 (Alive or Dead) and 9 (Sex), neither of which is in term_id [1], so iNaturalist cannot match it. Add the owning attribute to term_id or remove the unowned term_value_id.',
+    );
+
+    const multipleUnowned = annotationMembershipNotice(
+      { term_id: [1], term_value_id: [13, 18] },
+      DEFAULT_CONTROLLED_TERMS,
+    );
+    expect(multipleUnowned).toBe(
+      'term_value_id 13 (Flowers) belongs to term_id 12 (Flowers and Fruits); term_value_id 18 (Alive) belongs to term_id 17 (Alive or Dead); none of those attributes is in term_id [1], so iNaturalist cannot match them. Add the owning attribute to term_id or remove the unowned term_value_id.',
+    );
+  });
+
+  it('handles values shared across three attributes and sparse null labels without inventing facts', () => {
+    const sparseTerms = [
+      { id: 1, label: null, multivalued: false, values: [{ id: 6, label: null, blocking: false }] },
+      {
+        id: 101,
+        label: null,
+        multivalued: false,
+        values: [{ id: 50, label: null, blocking: false }],
+      },
+      {
+        id: 102,
+        label: 'Attr B',
+        multivalued: false,
+        values: [{ id: 50, label: 'Shared', blocking: false }],
+      },
+      {
+        id: 103,
+        label: null,
+        multivalued: false,
+        values: [{ id: 50, label: null, blocking: false }],
+      },
+    ];
+    expect(annotationMembershipNotice({ term_id: [1], term_value_id: [50] }, sparseTerms)).toBe(
+      'term_value_id 50 (Shared) belongs to term_id 101, 102 (Attr B), and 103, none of which is in term_id [1], so iNaturalist cannot match it. Add the owning attribute to term_id or remove the unowned term_value_id.',
+    );
+    expect(
+      annotationMembershipNotice({ term_id: [1], term_value_id: [18] }, [
+        { id: 1, label: null, multivalued: false, values: [] },
+        {
+          id: 17,
+          label: null,
+          multivalued: false,
+          values: [{ id: 18, label: null, blocking: false }],
+        },
+      ]),
+    ).toBe(
+      'term_value_id 18 belongs to term_id 17, which is not in term_id [1], so iNaturalist cannot match it. Add the owning attribute to term_id or remove the unowned term_value_id.',
+    );
+    expect(
+      annotationMembershipNotice({ term_id: [1], term_value_id: [18] }, [
+        { id: 1, label: 'Life Stage', multivalued: false, values: [] },
+        {
+          id: 17,
+          label: 'Alive\n[or] *Dead*',
+          multivalued: false,
+          values: [{ id: 18, label: '*Alive* & well', blocking: false }],
+        },
+      ]),
+    ).toBe(
+      'term_value_id 18 belongs to term_id 17, which is not in term_id [1], so iNaturalist cannot match it. Add the owning attribute to term_id or remove the unowned term_value_id.',
+    );
+  });
+
+  it('describes unlisted attribute and value IDs as unlisted, never invalid, and composes with unowned values', () => {
+    const unlistedValue = annotationMembershipNotice(
+      { term_id: [22], term_value_id: [62] },
+      DEFAULT_CONTROLLED_TERMS,
+    );
+    expect(unlistedValue).toBe(
+      'term_value_id 62 is unlisted in controlled_terms; iNaturalist still ran the query because unlisted annotations can match records (check published IDs with inaturalist_list_reference topic controlled_terms).',
+    );
+    expect(unlistedValue?.toLowerCase()).not.toContain('invalid');
+
+    const unlistedTerm = annotationMembershipNotice({ term_id: [999] }, DEFAULT_CONTROLLED_TERMS);
+    expect(unlistedTerm).toBe(
+      'term_id 999 is unlisted in controlled_terms; iNaturalist still ran the query because unlisted annotations can match records (check published IDs with inaturalist_list_reference topic controlled_terms).',
+    );
+    expect(unlistedTerm).not.toContain('term_value_id');
+
+    const partialUnlistedTerm = annotationMembershipNotice(
+      { term_id: [1, 999] },
+      DEFAULT_CONTROLLED_TERMS,
+    );
+    expect(partialUnlistedTerm).toBe(unlistedTerm);
+
+    const bothUnlisted = annotationMembershipNotice(
+      { term_id: [999], term_value_id: [888, 777] },
+      DEFAULT_CONTROLLED_TERMS,
+    );
+    expect(bothUnlisted).toBe(
+      'term_id 999 and term_value_id 888, 777 are unlisted in controlled_terms; iNaturalist still ran the query because unlisted annotations can match records (check published IDs with inaturalist_list_reference topic controlled_terms).',
+    );
+
+    const composed = annotationMembershipNotice(
+      { term_id: [1, 999], term_value_id: [18, 62] },
+      DEFAULT_CONTROLLED_TERMS,
+    );
+    expect(composed).toContain('term_value_id 18 (Alive) belongs to term_id 17 (Alive or Dead)');
+    expect(composed).toContain('term_id 999 and term_value_id 62 are unlisted in controlled_terms');
+  });
+
+  it('deduplicates repeated term_id and term_value_id values in first-seen order so each ID is named once', () => {
+    const repeatedUnowned = annotationMembershipNotice(
+      { term_id: [1, 1], term_value_id: [18, 18] },
+      DEFAULT_CONTROLLED_TERMS,
+    );
+    expect(repeatedUnowned?.match(/\b18\b/g)).toHaveLength(1);
+    expect(repeatedUnowned?.match(/term_id \[1\]/g)).toHaveLength(1);
+
+    const repeatedUnlisted = annotationMembershipNotice(
+      { term_id: [999, 999], term_value_id: [62, 62] },
+      DEFAULT_CONTROLLED_TERMS,
+    );
+    expect(repeatedUnlisted?.match(/\b999\b/g)).toHaveLength(1);
+    expect(repeatedUnlisted?.match(/\b62\b/g)).toHaveLength(1);
+  });
+
+  it('suppresses the generic annotation pairing option in wideningGuidance only when suppressAnnotationCheck is true', () => {
+    expect(
+      wideningGuidance({ quality_grade: ['research'], term_id: [1], term_value_id: [18] }, true, {
+        suppressAnnotationCheck: true,
+      }),
+    ).toBe('Widen the area, or set quality_grade to include "needs_id".');
+    expect(
+      wideningGuidance({ quality_grade: ['research', 'needs_id'], term_id: [999] }, false, {
+        suppressAnnotationCheck: true,
+      }),
+    ).toBeUndefined();
+    expect(
+      wideningGuidance({ quality_grade: ['research'], term_id: [1], term_value_id: [6] }, true, {
+        suppressAnnotationCheck: false,
+      }),
+    ).toBe(
+      'Widen the area, check the term_id/term_value_id pairing with inaturalist_list_reference topic controlled_terms, or set quality_grade to include "needs_id".',
+    );
   });
 });

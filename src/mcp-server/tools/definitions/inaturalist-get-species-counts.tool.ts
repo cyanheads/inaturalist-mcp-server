@@ -14,6 +14,7 @@ import {
 } from '@/mcp-server/tools/limit-policy.js';
 import {
   annotationFilterNotice,
+  annotationMembershipNotice,
   areaInputShape,
   blankAsUnset,
   captiveCohortNotice,
@@ -282,15 +283,22 @@ export const inaturalistGetSpeciesCounts = tool('inaturalist_get_species_counts'
     const hasArea = Object.keys(area.value).length > 0;
     ctx.log.info('Ranking taxa for an area', { perPage: input.per_page, hasArea });
 
-    const { total, species } = await getINaturalistService().getSpeciesCounts(params, ctx);
+    const service = getINaturalistService();
+    const { total, species } = await service.getSpeciesCounts(params, ctx);
     const radiusNotice = radiusClampNotice(area.radiusClamp, ctx, 'inaturalist_get_species_counts');
+    const taxonNotice = await taxonStatusNotice(input.taxon_id, ctx);
+    const terms = input.term_id?.length
+      ? await service.getControlledTermsSupplemental(ctx)
+      : undefined;
+    const membershipNotice = annotationMembershipNotice(input, terms);
     const leadNotices = [
       clampNotice,
       radiusNotice,
       emptyFilterNotice(input),
       annotationFilterNotice(input),
+      membershipNotice,
       captiveCohortNotice(input),
-      await taxonStatusNotice(input.taxon_id, ctx),
+      taxonNotice,
     ]
       .filter(Boolean)
       .join(' ');
@@ -317,7 +325,9 @@ export const inaturalistGetSpeciesCounts = tool('inaturalist_get_species_counts'
         );
       } else {
         const lead = 'No taxa recorded for those filters.';
-        const guidance = wideningGuidance(input, hasArea);
+        const guidance = wideningGuidance(input, hasArea, {
+          suppressAnnotationCheck: membershipNotice !== undefined,
+        });
         ctx.enrich.notice([leadNotices, lead, guidance].filter(Boolean).join(' '));
       }
       return { total_results: total, species };

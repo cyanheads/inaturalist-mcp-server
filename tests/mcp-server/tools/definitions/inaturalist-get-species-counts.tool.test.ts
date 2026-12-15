@@ -890,3 +890,150 @@ describe('format()', () => {
     expect(text.split(/\r\n|[\r\n]/).filter((line) => line.startsWith(FORGERY))).toEqual([]);
   });
 });
+
+describe('working 0.4.0 valid listed annotation characterization', () => {
+  it('stays silent on valid listed pairs with hits and retains generic pairing guidance when a valid pair returns 0', async () => {
+    fake.getSpeciesCounts.mockResolvedValueOnce({ total: 1, species: species(1) });
+    const hit = await runToolContract(inaturalistGetSpeciesCounts, {
+      place_id: 31,
+      taxon_id: 48662,
+      term_id: [1, 17],
+      term_value_id: [6, 18],
+    });
+    expect(hit.isError).toBeFalsy();
+    const hitNotice = (hit.structuredContent as { notice?: string }).notice ?? '';
+    expect(hitNotice).toContain('Multiple annotation values match any one annotation');
+    expect(hitNotice).not.toContain('belongs to');
+    expect(hitNotice).not.toContain('unlisted');
+
+    fake.getSpeciesCounts.mockResolvedValueOnce({ total: 0, species: [] });
+    const zeroValid = await runToolContract(inaturalistGetSpeciesCounts, {
+      place_id: 31,
+      taxon_id: 48662,
+      term_id: [12],
+      term_value_id: [13],
+    });
+    expect(zeroValid.isError).toBeFalsy();
+    const zeroNotice = (zeroValid.structuredContent as { notice?: string }).notice ?? '';
+    expect(zeroNotice).toContain(
+      'check the term_id/term_value_id pairing with inaturalist_list_reference topic controlled_terms and taxon_id',
+    );
+    expect(JSON.stringify(zeroValid.content)).toContain(
+      'check the term_id/term_value_id pairing with inaturalist_list_reference topic controlled_terms and taxon_id',
+    );
+  });
+});
+
+describe('issue #82 — annotation membership, unlisted, and unchecked notices on species counts', () => {
+  it('names parent attribute 17 on [1]+[18] zero-hit species counts and suppresses generic pairing hint on both surfaces', async () => {
+    const http = createFetchMock([
+      {
+        match: (req) =>
+          new URL(req.url).origin === 'https://api.inaturalist.org' &&
+          new URL(req.url).pathname === '/v1/observations/species_counts',
+        respond: () => Response.json({ total_results: 0, results: [] }),
+      },
+      {
+        match: 'https://api.inaturalist.org/v1/taxa/48662',
+        respond: () => Response.json({ results: [{ id: 48662, is_active: true }] }),
+      },
+      {
+        match: 'https://api.inaturalist.org/v1/controlled_terms',
+        respond: () =>
+          Response.json({
+            results: [
+              {
+                id: 1,
+                label: 'Life Stage',
+                multivalued: false,
+                values: [{ id: 6, label: 'Larva', blocking: false }],
+              },
+              {
+                id: 17,
+                label: 'Alive or Dead',
+                multivalued: false,
+                values: [{ id: 18, label: 'Alive', blocking: false }],
+              },
+            ],
+          }),
+      },
+    ]);
+    vi.mocked(getINaturalistService).mockReturnValue(
+      new INaturalistService({
+        userAgent: 'inaturalist-mcp-server/test (+https://example.test)',
+        minRequestIntervalMs: 0,
+        maxConcurrentRequests: 1,
+        dailyRequestBudget: 1000,
+      }),
+    );
+    http.install();
+    try {
+      const result = await runToolContract(inaturalistGetSpeciesCounts, {
+        place_id: 31,
+        taxon_id: 48662,
+        term_id: [1],
+        term_value_id: [18],
+        per_page: 1,
+      });
+      expect(result.isError).toBeFalsy();
+      // Sequential awaiting at maxConcurrentRequests: 1 runs all 3 requests without self-preemption!
+      expect(http.calls.map((c) => new URL(c.request.url).pathname)).toEqual([
+        '/v1/observations/species_counts',
+        '/v1/taxa/48662',
+        '/v1/controlled_terms',
+      ]);
+      const notice = (result.structuredContent as { notice?: string }).notice ?? '';
+      expect(notice).toContain('18 (Alive)');
+      expect(notice).toContain('17 (Alive or Dead)');
+      expect(notice).not.toContain('check the term_id/term_value_id pairing');
+      expect(JSON.stringify(result.content)).toContain('17 (Alive or Dead)');
+    } finally {
+      http.restore();
+    }
+  });
+
+  it('composes unlisted and unchecked notices across nonempty, truncated, and zero-hit pages and skips supplemental calls on primary failure', async () => {
+    fake.getSpeciesCounts.mockResolvedValue({ total: 100, species: species(25) });
+    const partialUnlistedTruncated = await runToolContract(inaturalistGetSpeciesCounts, {
+      term_id: [1, 999],
+      per_page: 25,
+    });
+    expect(partialUnlistedTruncated.isError).toBeFalsy();
+    const truncNotice =
+      (partialUnlistedTruncated.structuredContent as { notice?: string }).notice ?? '';
+    expect(truncNotice).toContain('Multiple annotation values match any one annotation');
+    expect(truncNotice).toContain('term_id 999 is unlisted in controlled_terms');
+    expect(truncNotice).toContain('100 taxa match. Raise page');
+    expect(JSON.stringify(partialUnlistedTruncated.content)).toContain(
+      'term_id 999 is unlisted in controlled_terms',
+    );
+
+    fake.getControlledTermsSupplemental.mockResolvedValue(undefined);
+    fake.getSpeciesCounts.mockResolvedValue({ total: 0, species: [] });
+    const uncheckedZero = await runToolContract(inaturalistGetSpeciesCounts, {
+      place_id: 31,
+      term_id: [1],
+      term_value_id: [18],
+    });
+    const uncheckedNotice = (uncheckedZero.structuredContent as { notice?: string }).notice ?? '';
+    expect(uncheckedNotice).toContain(
+      'Annotation IDs (term_id and term_value_id) were not checked against controlled_terms',
+    );
+    expect(uncheckedNotice).not.toContain('check the term_id/term_value_id pairing');
+    expect(JSON.stringify(uncheckedZero.content)).toContain('not checked against controlled_terms');
+
+    fake.getControlledTermsSupplemental.mockClear();
+    fake.getSpeciesCounts.mockRejectedValueOnce(
+      new McpError(JsonRpcErrorCode.ValidationError, 'Unknown place', {
+        reason: 'unknown_place_id',
+        retryable: false,
+      }),
+    );
+    const failed = await runToolContract(inaturalistGetSpeciesCounts, {
+      place_id: 99999999,
+      term_id: [1],
+    });
+    expect(failed.isError).toBe(true);
+    expect(fake.getControlledTermsSupplemental).not.toHaveBeenCalled();
+  });
+});

@@ -124,6 +124,46 @@ const CacheableProfile = Lineage.extend({
   wikipedia_url: z.string().nullish(),
 });
 
+function isCacheableTaxonProfile(payload: unknown, taxonId: number): boolean {
+  const parsed = TaxonStatusEnvelope.safeParse(payload);
+  if (!parsed.success || parsed.data.results[0].id !== taxonId) return false;
+  const [raw] = parsed.data.results;
+  return (
+    SuccessorIds.safeParse(raw.current_synonymous_taxon_ids).success &&
+    CacheableProfile.safeParse(raw).success
+  );
+}
+
+const ControlledTermValueShape = z.looseObject({
+  id: z.int(),
+  label: z.string().nullish(),
+  blocking: z.boolean().nullish(),
+});
+const ControlledTermShape = z.looseObject({
+  id: z.int(),
+  label: z.string().nullish(),
+  multivalued: z.boolean().nullish(),
+  values: z.array(ControlledTermValueShape).nullish(),
+});
+const ControlledTermsEnvelope = z.looseObject({
+  results: z.array(ControlledTermShape),
+});
+
+function isCacheableControlledTerms(payload: unknown): boolean {
+  return ControlledTermsEnvelope.safeParse(payload).success;
+}
+
+function isDegradableSupplementalError(err: unknown): boolean {
+  if (!(err instanceof McpError)) return false;
+  return (
+    err.data?.errorSource === 'FetchHttpError' ||
+    err.data?.reason === 'rate_budget_exhausted' ||
+    err.code === JsonRpcErrorCode.Timeout ||
+    err.code === JsonRpcErrorCode.ServiceUnavailable ||
+    err.code === JsonRpcErrorCode.SerializationError
+  );
+}
+
 /**
  * Backoff calibrated to the rate-limited / degraded band rather than the
  * ephemeral one — the upstream returns no `X-RateLimit-*` or `Retry-After`
@@ -307,6 +347,30 @@ type RequestSpec = {
   params?: QueryParams;
 };
 
+type SupplementalFetchOptions = {
+  redirect: 'manual';
+  signal: AbortSignal;
+};
+
+type SupplementalWaiter = {
+  readonly ctx: Context;
+  readonly deadline: number;
+  readonly reject: (err: unknown) => void;
+  readonly resolve: (payload: unknown) => void;
+};
+
+type SupplementalEntry = {
+  readonly coalesceKey: string;
+  readonly controller: AbortController;
+  deferred: boolean;
+  dispatched: boolean;
+  readonly key: string;
+  settled: boolean;
+  readonly shouldCache: ((payload: unknown) => boolean) | undefined;
+  readonly spec: RequestSpec;
+  readonly waiters: Set<SupplementalWaiter>;
+};
+
 /** `/search` labels each hit with its record kind; these are the four observed. */
 const SEARCH_TYPE_TO_KIND: Readonly<Record<string, CandidateKind>> = {
   Taxon: 'taxon',
@@ -332,7 +396,7 @@ function sleep(ms: number, signal: AbortSignal): Promise<void> {
 
 /** Numeric taxon queries stay on autocomplete and have at most one match, even with a page. */
 export function isNumericTaxonQuery(q: string): boolean {
-  return Number.isInteger(Number(q));
+  return /^[1-9]\d*$/.test(q);
 }
 
 export class INaturalistService {
@@ -345,6 +409,11 @@ export class INaturalistService {
   private nextStartAt = 0;
   private active = 0;
   private readonly waiting: Array<() => void> = [];
+  private readonly supplementalInFlight = new Map<string, SupplementalEntry>();
+  private readonly supplementalQueue: SupplementalEntry[] = [];
+  private supplementalTimer: ReturnType<typeof setTimeout> | undefined;
+  private supplementalTimerTarget = Number.POSITIVE_INFINITY;
+  private supplementalProcessing = false;
   private budgetDate = '';
   private budgetUsed = 0;
 
@@ -540,13 +609,13 @@ export class INaturalistService {
     url: string,
     endpoint: Endpoint,
     ctx: Context,
-    statusTimeoutMs?: number,
+    options?: SupplementalFetchOptions,
   ): Promise<unknown> {
-    const response = await fetchWithTimeout(url, statusTimeoutMs ?? TIMEOUT_MS, ctx, {
+    const response = await fetchWithTimeout(url, TIMEOUT_MS, ctx, {
       // A redirect would spend another request outside the supplemental pacing slot.
-      redirect: statusTimeoutMs === undefined ? 'follow' : 'manual',
+      redirect: options?.redirect ?? 'follow',
       headers: { 'User-Agent': this.userAgent, Accept: 'application/json' },
-      signal: ctx.signal,
+      signal: options?.signal ?? ctx.signal,
       expectedStatuses: [...EXPECTED_STATUSES],
     });
     const text = await response.text();
@@ -728,15 +797,24 @@ export class INaturalistService {
     params: QueryParams,
     include: ReadonlySet<ObservationExpansion>,
     ctx: Context,
-  ): Promise<{ total: number; observations: ProjectedObservation[] }> {
-    const [terms, payload] = await Promise.all([
-      include.has('annotations') ? this.getControlledTermIndex(ctx) : undefined,
+  ): Promise<{
+    total: number;
+    observations: ProjectedObservation[];
+    controlledTerms?: ControlledTerm[];
+  }> {
+    const [controlledTerms, payload] = await Promise.all([
+      include.has('annotations') ? this.getControlledTerms(ctx) : undefined,
       this.request<INaturalistEnvelope<RawObservation>>({ endpoint: 'observations', params }, ctx),
     ]);
+    const terms = controlledTerms ? buildControlledTermIndex(controlledTerms) : undefined;
     const observations = (payload.results ?? []).map((raw) =>
       projectObservation(raw, { include, ...(terms ? { terms } : {}) }),
     );
-    return { total: payload.total_results ?? observations.length, observations };
+    return {
+      total: payload.total_results ?? observations.length,
+      observations,
+      ...(controlledTerms ? { controlledTerms } : {}),
+    };
   }
 
   /**
@@ -884,17 +962,11 @@ export class INaturalistService {
     taxonId: number,
     ctx: Context,
   ): Promise<ReturnType<typeof projectTaxonLifecycle>> {
-    ctx.signal.throwIfAborted();
-    const deadline = Math.min(
-      Date.now() + STATUS_BUDGET_MS,
-      Date.parse(ctx.timestamp) + STATUS_CUTOFF_MS,
+    const payload = await this.readSupplemental(
+      { endpoint: 'taxa', path: String(taxonId) },
+      ctx,
+      (body) => isCacheableTaxonProfile(body, taxonId),
     );
-    const spec = { endpoint: 'taxa', path: String(taxonId) } as const;
-    const key = this.cacheKey(spec);
-    const cached = await this.readCache<unknown>(key, ctx);
-    ctx.signal.throwIfAborted();
-    const payload = cached ?? (await this.fetchTaxonStatus(this.buildUrl(spec), deadline, ctx));
-    ctx.signal.throwIfAborted();
     const parsed = TaxonStatusEnvelope.safeParse(payload);
     if (!parsed.success || parsed.data.results[0].id !== taxonId) return {};
     const [raw] = parsed.data.results;
@@ -902,47 +974,378 @@ export class INaturalistService {
     if (!ids.success) {
       return { is_active: raw.is_active };
     }
-    if (cached === null && CacheableProfile.safeParse(raw).success) {
-      await this.writeCache(key, payload, TAXON_TTL_SECONDS, ctx);
-      ctx.signal.throwIfAborted();
-    }
     return projectTaxonLifecycle({
       is_active: raw.is_active,
       current_synonymous_taxon_ids: ids.data ?? null,
     });
   }
 
-  /** Wait without reserving a slot or a start time. A primary arriving during the wait wins. */
-  private async fetchTaxonStatus(url: string, deadline: number, ctx: Context): Promise<unknown> {
-    if (this.nextStartAt >= deadline || this.active >= this.maxConcurrentRequests) return;
-    const delay = this.nextStartAt - Date.now();
-    if (delay > 0) await sleep(delay, ctx.signal);
+  /**
+   * Best-effort follow-up to check annotation filter IDs against the shared
+   * 24-hour `/controlled_terms` cache without blocking or failing primary queries.
+   */
+  async getControlledTermsSupplemental(ctx: Context): Promise<ControlledTerm[] | undefined> {
+    const payload = await this.readSupplemental(
+      { endpoint: 'controlled_terms' },
+      ctx,
+      isCacheableControlledTerms,
+    );
+    const parsed = ControlledTermsEnvelope.safeParse(payload);
+    if (!parsed.success) return;
+    return parsed.data.results.map(projectControlledTerm);
+  }
+
+  private async readSupplemental(
+    spec: RequestSpec,
+    ctx: Context,
+    shouldCache: (payload: unknown) => boolean,
+  ): Promise<unknown> {
+    ctx.signal.throwIfAborted();
+    const deadline = Math.min(
+      Date.now() + STATUS_BUDGET_MS,
+      Date.parse(ctx.timestamp) + STATUS_CUTOFF_MS,
+    );
+    const key = this.cacheKey(spec);
+    const cached = await this.readCache<unknown>(key, ctx);
+    ctx.signal.throwIfAborted();
+    const payload = cached ?? (await this.fetchSupplemental(spec, key, deadline, ctx, shouldCache));
+    ctx.signal.throwIfAborted();
+    return payload;
+  }
+
+  /**
+   * Non-blocking supplemental lookup: waits for free start windows in strict
+   * FIFO order without reserving slots or start times, re-reading the cache
+   * after waits and coalescing concurrent same-tenant misses with per-caller
+   * signal and deadline isolation.
+   */
+  private async fetchSupplemental(
+    spec: RequestSpec,
+    key: string,
+    deadline: number,
+    ctx: Context,
+    shouldCache?: (payload: unknown) => boolean,
+  ): Promise<unknown> {
     ctx.signal.throwIfAborted();
     const now = Date.now();
-    if (
-      now >= deadline ||
-      now < this.nextStartAt ||
-      this.active >= this.maxConcurrentRequests ||
-      this.waiting.length
-    )
-      return;
-    try {
-      this.consumeBudget();
-      this.active += 1;
-      return await this.runInSlot(ctx, () => this.fetchJson(url, 'taxa', ctx, deadline - now));
-    } catch (err) {
-      ctx.signal.throwIfAborted();
-      if (!(err instanceof McpError)) throw err;
+    if (now >= deadline) return;
+
+    const coalesceKey = `${ctx.tenantId ?? ''}:${key}`;
+    let entry = this.supplementalInFlight.get(coalesceKey);
+    const created = entry === undefined;
+    if (!entry) {
+      if (this.nextStartAt >= deadline) return;
       if (
-        err.data?.errorSource !== 'FetchHttpError' &&
-        err.data?.reason !== 'rate_budget_exhausted' &&
-        err.code !== JsonRpcErrorCode.Timeout &&
-        err.code !== JsonRpcErrorCode.ServiceUnavailable &&
-        err.code !== JsonRpcErrorCode.SerializationError
-      )
-        throw err;
+        now >= this.nextStartAt &&
+        this.supplementalQueue.length === 0 &&
+        (this.active >= this.maxConcurrentRequests || this.waiting.length > 0)
+      ) {
+        return;
+      }
+      entry = {
+        coalesceKey,
+        controller: new AbortController(),
+        deferred: false,
+        dispatched: false,
+        key,
+        settled: false,
+        shouldCache,
+        spec,
+        waiters: new Set(),
+      };
+      this.supplementalInFlight.set(coalesceKey, entry);
+      this.supplementalQueue.push(entry);
+    }
+
+    const activeEntry = entry;
+    return await new Promise<unknown>((resolve, reject) => {
+      let detached = false;
+      let waiter: SupplementalWaiter;
+      const detach = () => {
+        if (detached) return;
+        detached = true;
+        clearTimeout(deadlineTimer);
+        ctx.signal.removeEventListener('abort', onAbort);
+        activeEntry.waiters.delete(waiter);
+      };
+      const onAbort = () => {
+        detach();
+        if (activeEntry.waiters.size === 0 && !activeEntry.settled) {
+          this.cancelSupplementalEntry(activeEntry, ctx.signal.reason);
+        }
+        reject(ctx.signal.reason);
+      };
+      const onDeadline = () => {
+        detach();
+        if (activeEntry.waiters.size === 0 && !activeEntry.settled) {
+          this.cancelSupplementalEntry(
+            activeEntry,
+            new DOMException('Supplemental lookup timed out.', 'TimeoutError'),
+          );
+        }
+        resolve(undefined);
+      };
+      const deadlineTimer = setTimeout(onDeadline, Math.max(0, deadline - Date.now()));
+      ctx.signal.addEventListener('abort', onAbort, { once: true });
+      waiter = {
+        ctx,
+        deadline,
+        reject: (err) => {
+          detach();
+          reject(err);
+        },
+        resolve: (payload) => {
+          detach();
+          resolve(payload);
+        },
+      };
+      activeEntry.waiters.add(waiter);
+
+      if (created) {
+        this.pumpSupplementalQueue();
+        if (!activeEntry.dispatched && !activeEntry.settled) {
+          activeEntry.deferred = true;
+        }
+      }
+    });
+  }
+
+  private clearSupplementalTimer(): void {
+    if (this.supplementalTimer !== undefined) {
+      clearTimeout(this.supplementalTimer);
+      this.supplementalTimer = undefined;
+      this.supplementalTimerTarget = Number.POSITIVE_INFINITY;
+    }
+  }
+
+  private armSupplementalTimer(targetAt: number): void {
+    if (this.supplementalTimer !== undefined && this.supplementalTimerTarget <= targetAt) {
       return;
     }
+    this.clearSupplementalTimer();
+    const delay = Math.max(0, targetAt - Date.now());
+    this.supplementalTimerTarget = targetAt;
+    this.supplementalTimer = setTimeout(() => {
+      this.supplementalTimer = undefined;
+      this.supplementalTimerTarget = Number.POSITIVE_INFINITY;
+      this.pumpSupplementalQueue();
+    }, delay);
+  }
+
+  private evictSupplementalInFlight(entry: SupplementalEntry): void {
+    if (this.supplementalInFlight.get(entry.coalesceKey) === entry) {
+      this.supplementalInFlight.delete(entry.coalesceKey);
+    }
+  }
+
+  private removeQueuedSupplemental(entry: SupplementalEntry): boolean {
+    const wasHead = this.supplementalQueue[0] === entry;
+    if (!entry.dispatched) {
+      entry.dispatched = true;
+      const idx = this.supplementalQueue.indexOf(entry);
+      if (idx !== -1) this.supplementalQueue.splice(idx, 1);
+    }
+    return wasHead;
+  }
+
+  private cancelSupplementalEntry(entry: SupplementalEntry, reason: unknown): void {
+    entry.settled = true;
+    this.evictSupplementalInFlight(entry);
+    const wasHead = this.removeQueuedSupplemental(entry);
+    entry.controller.abort(reason);
+    if (wasHead || this.supplementalQueue.length === 0) {
+      this.clearSupplementalTimer();
+      this.pumpSupplementalQueue();
+    }
+  }
+
+  private settleSupplementalEntry(entry: SupplementalEntry, payload: unknown): void {
+    if (entry.settled) return;
+    entry.settled = true;
+    this.evictSupplementalInFlight(entry);
+    this.removeQueuedSupplemental(entry);
+    for (const waiter of [...entry.waiters]) {
+      waiter.resolve(payload);
+    }
+  }
+
+  private rejectSupplementalEntry(entry: SupplementalEntry, err: unknown): void {
+    if (entry.settled) return;
+    entry.settled = true;
+    this.evictSupplementalInFlight(entry);
+    this.removeQueuedSupplemental(entry);
+    for (const waiter of [...entry.waiters]) {
+      waiter.reject(err);
+    }
+  }
+
+  private maxWaiterDeadline(entry: SupplementalEntry): number {
+    let max = 0;
+    for (const waiter of entry.waiters) {
+      if (waiter.deadline > max) max = waiter.deadline;
+    }
+    return max;
+  }
+
+  private liveWaiter(entry: SupplementalEntry): SupplementalWaiter | undefined {
+    for (const waiter of entry.waiters) {
+      if (!waiter.ctx.signal.aborted) return waiter;
+    }
+    return;
+  }
+
+  private async readCacheForEntry(entry: SupplementalEntry): Promise<unknown> {
+    for (const waiter of [...entry.waiters]) {
+      if (waiter.ctx.signal.aborted) continue;
+      try {
+        return await this.readCache<unknown>(entry.key, waiter.ctx);
+      } catch (err) {
+        if (waiter.ctx.signal.aborted) continue;
+        throw err;
+      }
+    }
+    return null;
+  }
+
+  private async writeCacheForEntry(
+    entry: SupplementalEntry,
+    payload: unknown,
+    ttl: number,
+  ): Promise<void> {
+    for (const waiter of [...entry.waiters]) {
+      if (waiter.ctx.signal.aborted) continue;
+      try {
+        await this.writeCache(entry.key, payload, ttl, waiter.ctx);
+        return;
+      } catch (err) {
+        if (waiter.ctx.signal.aborted) continue;
+        throw err;
+      }
+    }
+  }
+
+  private pumpSupplementalQueue(): void {
+    if (this.supplementalProcessing || this.supplementalTimer !== undefined) return;
+    void this.drainSupplementalQueue();
+  }
+
+  private async drainSupplementalQueue(): Promise<void> {
+    this.supplementalProcessing = true;
+    try {
+      for (;;) {
+        const entry = this.supplementalQueue[0];
+        if (!entry) {
+          this.clearSupplementalTimer();
+          break;
+        }
+        if (entry.settled || entry.waiters.size === 0) {
+          this.removeQueuedSupplemental(entry);
+          continue;
+        }
+
+        if (entry.deferred) {
+          let cached: unknown;
+          try {
+            cached = await this.readCacheForEntry(entry);
+          } catch (err) {
+            this.rejectSupplementalEntry(entry, err);
+            continue;
+          }
+          if (entry.settled || entry.waiters.size === 0) {
+            this.removeQueuedSupplemental(entry);
+            continue;
+          }
+          if (cached !== null) {
+            this.settleSupplementalEntry(entry, cached);
+            continue;
+          }
+        }
+
+        const maxDeadline = this.maxWaiterDeadline(entry);
+        const now = Date.now();
+        if (now >= maxDeadline) {
+          this.settleSupplementalEntry(entry, undefined);
+          continue;
+        }
+        if (now < this.nextStartAt) {
+          if (this.nextStartAt >= maxDeadline) {
+            this.settleSupplementalEntry(entry, undefined);
+            continue;
+          }
+          entry.deferred = true;
+          this.armSupplementalTimer(this.nextStartAt);
+          break;
+        }
+        if (this.active >= this.maxConcurrentRequests || this.waiting.length > 0) {
+          this.settleSupplementalEntry(entry, undefined);
+          continue;
+        }
+
+        entry.dispatched = true;
+        this.supplementalQueue.shift();
+        void this.executeSupplementalFetch(entry, now);
+      }
+    } finally {
+      this.supplementalProcessing = false;
+    }
+  }
+
+  private async executeSupplementalFetch(entry: SupplementalEntry, now: number): Promise<void> {
+    const waiter = this.liveWaiter(entry);
+    if (!waiter) {
+      this.evictSupplementalInFlight(entry);
+      return;
+    }
+    try {
+      this.consumeBudget();
+    } catch (err) {
+      this.finishSupplementalError(entry, err);
+      return;
+    }
+    this.active += 1;
+    this.nextStartAt = now + this.minRequestIntervalMs;
+    let payload: unknown;
+    try {
+      const url = this.buildUrl(entry.spec);
+      payload = await this.fetchJson(url, entry.spec.endpoint, waiter.ctx, {
+        redirect: 'manual',
+        signal: entry.controller.signal,
+      });
+    } catch (err) {
+      this.finishSupplementalError(entry, err);
+      return;
+    } finally {
+      this.releaseSlot();
+    }
+
+    if (entry.settled || entry.waiters.size === 0) {
+      this.evictSupplementalInFlight(entry);
+      return;
+    }
+
+    const ttl = CACHE_TTL_SECONDS[entry.spec.endpoint];
+    if (ttl !== undefined && (entry.shouldCache === undefined || entry.shouldCache(payload))) {
+      try {
+        await this.writeCacheForEntry(entry, payload, ttl);
+      } catch (err) {
+        this.rejectSupplementalEntry(entry, err);
+        return;
+      }
+    }
+
+    this.settleSupplementalEntry(entry, payload);
+  }
+
+  private finishSupplementalError(entry: SupplementalEntry, err: unknown): void {
+    if (entry.settled || entry.waiters.size === 0 || entry.controller.signal.aborted) {
+      this.evictSupplementalInFlight(entry);
+      return;
+    }
+    if (isDegradableSupplementalError(err)) {
+      this.settleSupplementalEntry(entry, undefined);
+      return;
+    }
+    this.rejectSupplementalEntry(entry, err);
   }
 }
 
