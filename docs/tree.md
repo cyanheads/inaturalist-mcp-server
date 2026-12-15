@@ -1,6 +1,6 @@
 # inaturalist-mcp-server - Directory Structure
 
-Generated on: 2026-10-26 07:20:18
+Generated on: 2026-12-15 00:57:29
 
 ```text
 inaturalist-mcp-server/
@@ -163,7 +163,8 @@ inaturalist-mcp-server/
 │   │       ├── limit-policy.ts
 │   │       ├── observation-filters.ts
 │   │       ├── observation-record.ts
-│   │       └── taxon-document.ts
+│   │       ├── taxon-document.ts
+│   │       └── taxon-status-notice.ts
 │   ├── services/
 │   │   └── inaturalist/
 │   │       ├── inaturalist-service.ts
@@ -203,7 +204,9 @@ inaturalist-mcp-server/
 │   │       ├── quality-grade-compatibility.test.ts
 │   │       ├── query-contracts.test.ts
 │   │       ├── ranking-limits.test.ts
-│   │       └── taxon-document.test.ts
+│   │       ├── taxon-document.test.ts
+│   │       ├── taxon-status.test.ts
+│   │       └── window-recovery.test.ts
 │   ├── scripts/
 │   │   └── clean-mcpb.test.ts
 │   ├── services/
@@ -212,6 +215,7 @@ inaturalist-mcp-server/
 │   │       ├── inaturalist-service.test.ts
 │   │       ├── projections-taxon.test.ts
 │   │       ├── projections.test.ts
+│   │       ├── taxon-profile-cache.test.ts
 │   │       └── vocabularies.test.ts
 │   └── smoke/
 │       └── definitions.smoke.test.ts
@@ -225,6 +229,7 @@ inaturalist-mcp-server/
 ├── bun.lock
 ├── bunfig.toml
 ├── CHANGELOG.md
+├── CITATION.cff
 ├── CLAUDE.md
 ├── devcheck.config.json
 ├── Dockerfile
@@ -237,6 +242,7 @@ inaturalist-mcp-server/
 ├── server.json
 ├── tsconfig.build.json
 ├── tsconfig.json
+├── tsconfig.scripts.json
 └── vitest.config.ts
 ```
 
