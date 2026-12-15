@@ -6,16 +6,25 @@
  */
 
 import { JsonRpcErrorCode } from '@cyanheads/mcp-ts-core/errors';
-import { createMockContext, getEnrichment, runToolContract } from '@cyanheads/mcp-ts-core/testing';
+import {
+  createFetchMock,
+  createMockContext,
+  getEnrichment,
+  type MockContextLogger,
+  runToolContract,
+} from '@cyanheads/mcp-ts-core/testing';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { inaturalistResolveName } from '@/mcp-server/tools/definitions/inaturalist-resolve-name.tool.js';
-import { getINaturalistService } from '@/services/inaturalist/inaturalist-service.js';
+import {
+  getINaturalistService,
+  INaturalistService,
+} from '@/services/inaturalist/inaturalist-service.js';
 import {
   asService,
   createFakeService,
   resetFakeService,
 } from '../../../helpers/fake-inaturalist-service.js';
-import { resolvedCandidate } from '../../../helpers/fixtures.js';
+import { rawTaxon, resolvedCandidate } from '../../../helpers/fixtures.js';
 
 vi.mock('@/services/inaturalist/inaturalist-service.js', async (importOriginal) => {
   const actual =
@@ -704,5 +713,398 @@ describe('format()', () => {
     const text = block && 'text' in block ? block.text : '';
 
     expect(text.split(/\r\n|[\r\n]/).filter((line) => line.startsWith(FORGERY))).toEqual([]);
+  });
+});
+
+describe('working 0.4.0 numeric and rank query characterization', () => {
+  it('preserves numeric ID lookup without rank, matching rank: "species", and text rank misses through the real service', async () => {
+    const monarchRaw = rawTaxon({
+      id: 48662,
+      name: 'Danaus plexippus',
+      rank: 'species',
+      rank_level: 10,
+      is_active: true,
+      preferred_common_name: 'Monarch',
+      observations_count: 575_088,
+      matched_term: null,
+    });
+    const http = createFetchMock([
+      {
+        match: (req) => {
+          const url = new URL(req.url);
+          return (
+            url.origin === 'https://api.inaturalist.org' &&
+            url.pathname === '/v1/taxa/autocomplete' &&
+            url.searchParams.get('q') === '48662'
+          );
+        },
+        respond: () =>
+          Response.json({ total_results: 1, page: 1, per_page: 10, results: [monarchRaw] }),
+      },
+      {
+        match: (req) => {
+          const url = new URL(req.url);
+          return (
+            url.origin === 'https://api.inaturalist.org' &&
+            url.pathname === '/v1/taxa/autocomplete' &&
+            url.searchParams.get('q') === 'Danaus plexippus' &&
+            url.searchParams.get('rank') === 'family'
+          );
+        },
+        respond: () => Response.json({ total_results: 0, page: 1, per_page: 10, results: [] }),
+      },
+    ]);
+    vi.mocked(getINaturalistService).mockReturnValue(
+      new INaturalistService({
+        userAgent: 'inaturalist-mcp-server/test (+https://example.test)',
+        minRequestIntervalMs: 0,
+        maxConcurrentRequests: 4,
+        dailyRequestBudget: 1000,
+      }),
+    );
+    http.install();
+    try {
+      const unranked = await runToolContract(inaturalistResolveName, { q: '48662' });
+      expect(unranked.isError).toBeFalsy();
+      expect(unranked.structuredContent).toMatchObject({
+        found: true,
+        totalCount: 1,
+        shown: 1,
+        truncated: false,
+        candidates: [{ id: 48662, name: 'Danaus plexippus', rank: 'species' }],
+      });
+
+      const matchingRank = await runToolContract(inaturalistResolveName, {
+        q: '48662',
+        rank: 'species',
+      });
+      expect(matchingRank.isError).toBeFalsy();
+      expect(matchingRank.structuredContent).toMatchObject({
+        found: true,
+        totalCount: 1,
+        shown: 1,
+        truncated: false,
+        candidates: [{ id: 48662, rank: 'species' }],
+      });
+      expect(matchingRank.content.map((b) => ('text' in b ? b.text : '')).join('\n')).toContain(
+        'rank species',
+      );
+
+      const matchingRankPage2 = await runToolContract(inaturalistResolveName, {
+        q: '48662',
+        rank: 'species',
+        page: 2,
+      });
+      expect(matchingRankPage2.structuredContent).toMatchObject({
+        found: true,
+        totalCount: 1,
+        shown: 0,
+        truncated: false,
+        candidates: [],
+        notice:
+          'Numeric taxon IDs have at most one match. Request page 1, the first and last page.',
+      });
+
+      const textRankMiss = await runToolContract(inaturalistResolveName, {
+        q: 'Danaus plexippus',
+        rank: 'family',
+      });
+      expect(textRankMiss.structuredContent).toMatchObject({
+        found: false,
+        totalCount: 0,
+        shown: 0,
+        truncated: false,
+        candidates: [],
+        guidance:
+          'No taxon of that rank matched that text. Re-run without rank, or list valid ranks with inaturalist_list_reference topic ranks.',
+      });
+
+      expect(http.calls).toHaveLength(4);
+    } finally {
+      http.restore();
+    }
+  });
+});
+
+describe('issue #81 — numeric taxon rank filter and isNumericTaxonQuery', () => {
+  const RANK_MISS_GUIDANCE =
+    'No taxon of that rank matched that text. Re-run without rank, or list valid ranks with inaturalist_list_reference topic ranks.';
+
+  it('rejects coarser and finer rank mismatches on numeric taxon IDs across unpaged, page 1, and page 2 with 1 request per call', async () => {
+    const monarchRaw = rawTaxon({
+      id: 48662,
+      name: 'Danaus plexippus',
+      rank: 'species',
+      rank_level: 10,
+      is_active: true,
+      preferred_common_name: 'Monarch',
+      observations_count: 575_088,
+      matched_term: null,
+    });
+    const http = createFetchMock([
+      {
+        match: (req) => {
+          const url = new URL(req.url);
+          return (
+            url.origin === 'https://api.inaturalist.org' &&
+            url.pathname === '/v1/taxa/autocomplete' &&
+            url.searchParams.get('q') === '48662'
+          );
+        },
+        respond: () =>
+          Response.json({ total_results: 1, page: 1, per_page: 10, results: [monarchRaw] }),
+      },
+    ]);
+    vi.mocked(getINaturalistService).mockReturnValue(
+      new INaturalistService({
+        userAgent: 'inaturalist-mcp-server/test (+https://example.test)',
+        minRequestIntervalMs: 0,
+        maxConcurrentRequests: 4,
+        dailyRequestBudget: 1000,
+      }),
+    );
+    http.install();
+    try {
+      for (const rank of ['family', 'subspecies'] as const) {
+        for (const page of [undefined, 1, 2] as const) {
+          const callsBefore = http.calls.length;
+          const result = await runToolContract(inaturalistResolveName, {
+            q: '48662',
+            rank,
+            ...(page === undefined ? {} : { page }),
+          });
+          expect(http.calls.length - callsBefore).toBe(1);
+          expect(result.isError).toBeFalsy();
+          expect(result.structuredContent).toEqual({
+            found: false,
+            candidates: [],
+            guidance: RANK_MISS_GUIDANCE,
+            totalCount: 0,
+            shown: 0,
+            cap: 10,
+            truncated: false,
+          });
+          const text = result.content.map((b) => ('text' in b ? b.text : '')).join('\n');
+          expect(text).toContain('**found:** false — No match');
+          expect(text).toContain(RANK_MISS_GUIDANCE);
+          expect(text).not.toContain('Numeric taxon IDs have at most one match');
+        }
+      }
+      expect(http.calls).toHaveLength(6);
+    } finally {
+      http.restore();
+    }
+  });
+
+  it('slices to the exact-ID singleton before checking rank and normalizes totalCount on excess autocomplete rows', async () => {
+    fake.autocompleteTaxa.mockResolvedValue({
+      total: 2,
+      candidates: [
+        resolvedCandidate({ id: 7, name: 'Species seven', rank: 'species' }),
+        resolvedCandidate({ id: 99, name: 'Family 7', rank: 'family' }),
+      ],
+    });
+
+    const mismatch = await runToolContract(inaturalistResolveName, {
+      q: '7',
+      rank: 'family',
+      limit: 50,
+    });
+    expect(mismatch.structuredContent).toEqual({
+      found: false,
+      candidates: [],
+      guidance: RANK_MISS_GUIDANCE,
+      totalCount: 0,
+      shown: 0,
+      cap: 30,
+      truncated: false,
+      notice: 'limit 50 was clamped to 30.',
+    });
+
+    const match = await runToolContract(inaturalistResolveName, { q: '7', rank: 'species' });
+    expect(match.structuredContent).toMatchObject({
+      found: true,
+      totalCount: 1,
+      shown: 1,
+      truncated: false,
+      candidates: [{ id: 7, rank: 'species' }],
+    });
+  });
+
+  it('treats leading-zero, padded, zero, and negative queries as non-numeric text on explicit pages', async () => {
+    const http = createFetchMock([
+      {
+        match: (req) => new URL(req.url).origin === 'https://api.inaturalist.org',
+        respond: () => Response.json({ total_results: 0, page: 1, per_page: 50, results: [] }),
+      },
+    ]);
+    vi.mocked(getINaturalistService).mockReturnValue(
+      new INaturalistService({
+        userAgent: 'inaturalist-mcp-server/test (+https://example.test)',
+        minRequestIntervalMs: 0,
+        maxConcurrentRequests: 4,
+        dailyRequestBudget: 1000,
+      }),
+    );
+    http.install();
+    try {
+      for (const q of ['048662', ' 48662 ', '0', '-1']) {
+        const result = await runToolContract(inaturalistResolveName, { q, page: 1, limit: 50 });
+        expect(result.isError).toBeFalsy();
+        expect(result.structuredContent).toMatchObject({
+          found: false,
+          cap: 50,
+          totalCount: 0,
+          shown: 0,
+        });
+        expect((result.structuredContent as { notice?: string }).notice).toBeUndefined();
+      }
+      expect(http.calls).toHaveLength(4);
+      for (const call of http.calls) {
+        expect(new URL(call.request.url).pathname).toBe('/v1/taxa');
+      }
+    } finally {
+      http.restore();
+    }
+  });
+});
+
+describe('issue #89 — blank_query rejection and non-alphanumeric miss guidance', () => {
+  it('declares blank_query in errors and fails whitespace-only q before applyLimit or upstream I/O across every type', async () => {
+    const entry = inaturalistResolveName.errors?.find((e) => e.reason === 'blank_query');
+    expect(entry).toMatchObject({
+      reason: 'blank_query',
+      code: JsonRpcErrorCode.ValidationError,
+    });
+    expect(entry?.recovery).toContain('q');
+
+    const http = createFetchMock([
+      { match: () => true, respond: () => Response.json({ total_results: 214, results: [] }) },
+    ]);
+    vi.mocked(getINaturalistService).mockReturnValue(
+      new INaturalistService({
+        userAgent: 'inaturalist-mcp-server/test (+https://example.test)',
+        minRequestIntervalMs: 0,
+        maxConcurrentRequests: 4,
+        dailyRequestBudget: 1000,
+      }),
+    );
+    http.install();
+    try {
+      for (const type of ['taxon', 'place', 'project', 'user', 'any'] as const) {
+        for (const q of [' ', '\t', '\u00a0']) {
+          const ctx = createMockContext({ errors: inaturalistResolveName.errors });
+          const log = ctx.log as MockContextLogger;
+          const parsed = inaturalistResolveName.input.parse({ q, type, limit: 999 });
+          await expect(inaturalistResolveName.handler(parsed, ctx)).rejects.toMatchObject({
+            code: JsonRpcErrorCode.ValidationError,
+            data: { reason: 'blank_query' },
+          });
+          expect(log.calls.some((c) => c.msg.includes('Read limit clamped'))).toBe(false);
+
+          const result = await runToolContract(inaturalistResolveName, { q, type, limit: 999 });
+          expect(result.isError).toBe(true);
+          expect(result.structuredContent).toMatchObject({
+            error: {
+              code: JsonRpcErrorCode.ValidationError,
+              data: {
+                reason: 'blank_query',
+                recovery: { hint: expect.stringContaining('q') },
+              },
+            },
+          });
+          const text = result.content.map((b) => ('text' in b ? b.text : '')).join('\n');
+          expect(text).toContain('blank_query');
+          expect(text).toContain('q');
+        }
+      }
+
+      const rankConflictCtx = createMockContext({ errors: inaturalistResolveName.errors });
+      const rankConflictLog = rankConflictCtx.log as MockContextLogger;
+      const rankConflictInput = inaturalistResolveName.input.parse({
+        q: ' ',
+        type: 'place',
+        rank: 'species',
+        limit: 999,
+      });
+      await expect(
+        inaturalistResolveName.handler(rankConflictInput, rankConflictCtx),
+      ).rejects.toMatchObject({
+        code: JsonRpcErrorCode.ValidationError,
+        data: { reason: 'rank_not_applicable' },
+      });
+      expect(rankConflictLog.calls.some((c) => c.msg.includes('Read limit clamped'))).toBe(false);
+
+      const rankConflict = await runToolContract(inaturalistResolveName, {
+        q: ' ',
+        type: 'place',
+        rank: 'species',
+        limit: 999,
+      });
+      expect(rankConflict.isError).toBe(true);
+      expect(rankConflict.structuredContent).toMatchObject({
+        error: { data: { reason: 'rank_not_applicable' } },
+      });
+
+      expect(http.calls).toHaveLength(0);
+    } finally {
+      http.restore();
+    }
+  });
+
+  it('replaces spelling miss guidance when q contains no letters or numbers, while preserving non-alphanumeric hits and empty pages', async () => {
+    fake.autocompleteTaxa.mockResolvedValue({ total: 0, candidates: [] });
+    fake.searchRecords.mockResolvedValue({ total: 0, candidates: [] });
+
+    for (const args of [
+      { q: '!!!' },
+      { q: '!!!', rank: 'family' as const },
+      { q: '...', type: 'place' as const },
+      { q: '🦋', type: 'any' as const },
+    ]) {
+      const miss = await runToolContract(inaturalistResolveName, args);
+      expect(miss.isError).toBeFalsy();
+      const structured = miss.structuredContent as { found: boolean; guidance?: string };
+      expect(structured.found).toBe(false);
+      expect(structured.guidance).toContain('no letters or numbers');
+      expect(structured.guidance).toContain('letters or digits');
+      expect(structured.guidance).not.toContain('spelling');
+      const text = miss.content.map((b) => ('text' in b ? b.text : '')).join('\n');
+      expect(text).toContain('no letters or numbers');
+    }
+
+    fake.searchRecords.mockResolvedValueOnce({
+      total: 1,
+      candidates: [
+        {
+          kind: 'place',
+          id: 204052,
+          name: '(E)PCPP Three Cornered Pond',
+          display_name: '(E)PCPP Three Cornered Pond, MA, US',
+        },
+      ],
+    });
+    const hit = await runToolContract(inaturalistResolveName, { q: '(', type: 'place' });
+    expect(hit.structuredContent).toMatchObject({
+      found: true,
+      shown: 1,
+      totalCount: 1,
+      candidates: [{ id: 204052 }],
+    });
+    expect((hit.structuredContent as { guidance?: string }).guidance).toBeUndefined();
+
+    fake.searchRecords.mockResolvedValueOnce({ total: 1, candidates: [] });
+    const pastEnd = await runToolContract(inaturalistResolveName, {
+      q: '(',
+      type: 'place',
+      page: 2,
+      limit: 1,
+    });
+    expect(pastEnd.structuredContent).toMatchObject({
+      found: true,
+      shown: 0,
+      totalCount: 1,
+      notice: expect.stringContaining('Page 2 is past the end'),
+    });
   });
 });

@@ -12,9 +12,14 @@ import {
   limitSchema,
   SERVED_CAPS,
 } from '@/mcp-server/tools/limit-policy.js';
-import { blankAsUnset, checkBoundingBox } from '@/mcp-server/tools/observation-filters.js';
+import {
+  blankAsUnset,
+  checkBoundingBox,
+  HAS_ALPHANUMERIC,
+} from '@/mcp-server/tools/observation-filters.js';
 import { inlineText } from '@/mcp-server/tools/observation-record.js';
 import { getINaturalistService } from '@/services/inaturalist/inaturalist-service.js';
+import type { BoundingBox } from '@/services/inaturalist/types.js';
 
 const PER_PAGE_MAX = SERVED_CAPS.findPlaces;
 
@@ -154,6 +159,13 @@ export const inaturalistFindPlaces = tool('inaturalist_find_places', {
         'Pass q to search place names, or all four of nelat, nelng, swlat and swlng, with nelat at or north of swlat, to list the places covering a map area.',
     },
     {
+      reason: 'blank_query',
+      code: JsonRpcErrorCode.ValidationError,
+      when: 'q contains only whitespace characters.',
+      recovery:
+        'Pass a place name in q containing non-whitespace characters, or omit q and pass all four of nelat, nelng, swlat and swlng to list places covering a map area.',
+    },
+    {
       reason: 'rate_budget_exhausted',
       code: JsonRpcErrorCode.RateLimited,
       when: 'This server has spent its daily iNaturalist request budget for the current UTC day.',
@@ -167,6 +179,38 @@ export const inaturalistFindPlaces = tool('inaturalist_find_places', {
   async handler(input, ctx) {
     const { q, nelat, nelng, swlat, swlng } = input;
     const supplied = [nelat, nelng, swlat, swlng].filter((corner) => corner !== undefined).length;
+
+    let target: { kind: 'name'; q: string } | { kind: 'bbox'; bbox: BoundingBox };
+    if (q !== undefined) {
+      if (supplied > 0) {
+        throw ctx.fail(
+          'invalid_geography',
+          'A place-name query and a bounding box cannot be combined.',
+        );
+      }
+      if (q.trim() === '') {
+        throw ctx.fail('blank_query', 'q must contain at least one non-whitespace character.');
+      }
+      target = { kind: 'name', q };
+    } else {
+      if (
+        nelat === undefined ||
+        nelng === undefined ||
+        swlat === undefined ||
+        swlng === undefined
+      ) {
+        throw ctx.fail(
+          'invalid_geography',
+          `The bounding box is incomplete — ${supplied} of four corners were supplied, and no q was given.`,
+        );
+      }
+      const boxProblem = checkBoundingBox({ nelat, swlat });
+      if (boxProblem) {
+        throw ctx.fail('invalid_geography', boxProblem);
+      }
+      target = { kind: 'bbox', bbox: { nelat, nelng, swlat, swlng } };
+    }
+
     const service = getINaturalistService();
     const { applied: perPage, notice: clampNotice } = applyLimit(
       input.per_page,
@@ -177,15 +221,9 @@ export const inaturalistFindPlaces = tool('inaturalist_find_places', {
     );
     const withClamp = (notice: string) => [clampNotice, notice].filter(Boolean).join(' ');
 
-    if (q !== undefined) {
-      if (supplied > 0) {
-        throw ctx.fail(
-          'invalid_geography',
-          'A place-name query and a bounding box cannot be combined.',
-        );
-      }
+    if (target.kind === 'name') {
       ctx.log.info('Resolving a place name');
-      const { total, places } = await service.autocompletePlaces(q, perPage, ctx);
+      const { total, places } = await service.autocompletePlaces(target.q, perPage, ctx);
       ctx.enrich.total(total);
       // The baseline disclosure rides every path — the enrichment block declares
       // these three as required, and `ctx.enrich.truncated` below overwrites them
@@ -194,7 +232,9 @@ export const inaturalistFindPlaces = tool('inaturalist_find_places', {
       if (places.length === 0) {
         ctx.enrich.notice(
           withClamp(
-            'No place matched that text. Try whole words or the beginning of the official display name, or pass a bounding box to list places covering a map area.',
+            HAS_ALPHANUMERIC.test(target.q)
+              ? 'No place matched that text. Try whole words or the beginning of the official display name, or pass a bounding box to list places covering a map area.'
+              : 'q contains no letters or numbers to match. Pass a place name containing letters or digits, or omit q and pass a four-corner bounding box (nelat, nelng, swlat, swlng) to list places covering a map area.',
           ),
         );
       } else if (total > places.length) {
@@ -211,24 +251,8 @@ export const inaturalistFindPlaces = tool('inaturalist_find_places', {
       return { places };
     }
 
-    if (nelat === undefined || nelng === undefined || swlat === undefined || swlng === undefined) {
-      throw ctx.fail(
-        'invalid_geography',
-        `The bounding box is incomplete — ${supplied} of four corners were supplied, and no q was given.`,
-      );
-    }
-
-    const boxProblem = checkBoundingBox({ nelat, swlat });
-    if (boxProblem) {
-      throw ctx.fail('invalid_geography', boxProblem);
-    }
-
     ctx.log.info('Listing places covering a map area');
-    const { total, standard, community } = await service.nearbyPlaces(
-      { nelat, nelng, swlat, swlng },
-      perPage,
-      ctx,
-    );
+    const { total, standard, community } = await service.nearbyPlaces(target.bbox, perPage, ctx);
     // per_page bounds each list on its own, so the response ceiling is twice
     // it, and only a list that reached per_page can have been cut.
     const shown = standard.length + community.length;

@@ -7,17 +7,26 @@
  */
 
 import { JsonRpcErrorCode } from '@cyanheads/mcp-ts-core/errors';
-import { createMockContext, getEnrichment, runToolContract } from '@cyanheads/mcp-ts-core/testing';
+import {
+  createFetchMock,
+  createMockContext,
+  getEnrichment,
+  type MockContextLogger,
+  runToolContract,
+} from '@cyanheads/mcp-ts-core/testing';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { inaturalistFindPlaces } from '@/mcp-server/tools/definitions/inaturalist-find-places.tool.js';
-import { getINaturalistService } from '@/services/inaturalist/inaturalist-service.js';
+import {
+  getINaturalistService,
+  INaturalistService,
+} from '@/services/inaturalist/inaturalist-service.js';
 import { failingUpstream } from '../../../helpers/failing-upstream.js';
 import {
   asService,
   createFakeService,
   resetFakeService,
 } from '../../../helpers/fake-inaturalist-service.js';
-import { projectedPlace } from '../../../helpers/fixtures.js';
+import { projectedPlace, rawPlace } from '../../../helpers/fixtures.js';
 
 vi.mock('@/services/inaturalist/inaturalist-service.js', async (importOriginal) => {
   const actual =
@@ -475,5 +484,221 @@ describe('format()', () => {
     const text = block && 'text' in block ? block.text : '';
 
     expect(text.split(/\r\n|[\r\n]/).filter((line) => line.startsWith(FORGERY))).toEqual([]);
+  });
+});
+
+describe('working 0.4.0 symbol and blank-unset characterization', () => {
+  it('preserves symbol query "(" matches and blank q: "" bounding-box fallback through the real service', async () => {
+    const parenPlaces = [
+      rawPlace({
+        id: 204052,
+        slug: 'e-pcpp-three-cornered-pond',
+        name: '(E)PCPP Three Cornered Pond',
+        display_name: '(E)PCPP Three Cornered Pond, MA, US',
+        place_type: 20,
+        admin_level: null,
+        ancestor_place_ids: [97394, 1, 2, 1698, 204052],
+        location: '41.8583078106,-70.6736506292',
+      }),
+      rawPlace({
+        id: 229559,
+        slug: '-848-wi-highway-80-',
+        name: '(848 WI Highway 80)',
+        display_name: '(848 WI Highway 80), WI, US',
+        place_type: 17,
+        admin_level: null,
+        ancestor_place_ids: [97394, 1, 32, 116657, 229559],
+        location: '44.2763387336,-90.1317566664',
+      }),
+    ];
+    const http = createFetchMock([
+      {
+        match: (req) => {
+          const url = new URL(req.url);
+          return (
+            url.origin === 'https://api.inaturalist.org' &&
+            url.pathname === '/v1/places/autocomplete' &&
+            url.searchParams.get('q') === '('
+          );
+        },
+        respond: () =>
+          Response.json({ total_results: 2, page: 1, per_page: 10, results: parenPlaces }),
+      },
+      {
+        match: (req) => {
+          const url = new URL(req.url);
+          return (
+            url.origin === 'https://api.inaturalist.org' && url.pathname === '/v1/places/nearby'
+          );
+        },
+        respond: () =>
+          Response.json({ total_results: 1, results: { standard: [rawPlace()], community: [] } }),
+      },
+    ]);
+    vi.mocked(getINaturalistService).mockReturnValue(
+      new INaturalistService({
+        userAgent: 'inaturalist-mcp-server/test (+https://example.test)',
+        minRequestIntervalMs: 0,
+        maxConcurrentRequests: 4,
+        dailyRequestBudget: 1000,
+      }),
+    );
+    http.install();
+    try {
+      const symbolResult = await runToolContract(inaturalistFindPlaces, { q: '(' });
+      expect(symbolResult.isError).toBeFalsy();
+      expect(symbolResult.structuredContent).toMatchObject({
+        totalCount: 2,
+        shown: 2,
+        truncated: false,
+        places: [{ id: 204052 }, { id: 229559 }],
+      });
+      expect((symbolResult.structuredContent as { notice?: string }).notice).toBeUndefined();
+      const symbolText = symbolResult.content.map((b) => ('text' in b ? b.text : '')).join('\n');
+      expect(symbolText).toContain('(E)PCPP Three Cornered Pond, MA, US');
+      expect(symbolText).toContain('(848 WI Highway 80), WI, US');
+
+      const blankWithBox = await runToolContract(inaturalistFindPlaces, {
+        q: '',
+        nelat: 48,
+        nelng: -122,
+        swlat: 47,
+        swlng: -123,
+      });
+      expect(blankWithBox.isError).toBeFalsy();
+      expect(blankWithBox.structuredContent).toMatchObject({
+        totalCount: 1,
+        shown: 1,
+        standard: [{ id: 1 }],
+        community: [],
+      });
+
+      expect(http.calls).toHaveLength(2);
+    } finally {
+      http.restore();
+    }
+  });
+});
+
+describe('issue #89 — blank_query rejection and non-alphanumeric zero-hit notice', () => {
+  it('declares blank_query with bounding-box recovery and rejects whitespace-only q before applyLimit or upstream I/O', async () => {
+    const entry = inaturalistFindPlaces.errors?.find((e) => e.reason === 'blank_query');
+    expect(entry).toMatchObject({
+      reason: 'blank_query',
+      code: JsonRpcErrorCode.ValidationError,
+    });
+    for (const token of ['q', 'nelat', 'nelng', 'swlat', 'swlng']) {
+      expect(entry?.recovery).toContain(token);
+    }
+
+    const http = createFetchMock([
+      { match: () => true, respond: () => Response.json({ total_results: 214, results: [] }) },
+    ]);
+    vi.mocked(getINaturalistService).mockReturnValue(
+      new INaturalistService({
+        userAgent: 'inaturalist-mcp-server/test (+https://example.test)',
+        minRequestIntervalMs: 0,
+        maxConcurrentRequests: 4,
+        dailyRequestBudget: 1000,
+      }),
+    );
+    http.install();
+    try {
+      for (const q of [' ', '\t', '\u00a0']) {
+        const ctx = createMockContext({ errors: inaturalistFindPlaces.errors });
+        const log = ctx.log as MockContextLogger;
+        const parsed = inaturalistFindPlaces.input.parse({ q, per_page: 99 });
+        await expect(inaturalistFindPlaces.handler(parsed, ctx)).rejects.toMatchObject({
+          code: JsonRpcErrorCode.ValidationError,
+          data: { reason: 'blank_query' },
+        });
+        expect(log.calls.some((c) => c.msg.includes('Read limit clamped'))).toBe(false);
+
+        const result = await runToolContract(inaturalistFindPlaces, { q, per_page: 99 });
+        expect(result.isError).toBe(true);
+        expect(result.structuredContent).toMatchObject({
+          error: {
+            code: JsonRpcErrorCode.ValidationError,
+            data: {
+              reason: 'blank_query',
+              recovery: { hint: expect.stringContaining('nelat') },
+            },
+          },
+        });
+        const text = result.content.map((b) => ('text' in b ? b.text : '')).join('\n');
+        expect(text).toContain('blank_query');
+        expect(text).toContain('nelat');
+      }
+
+      for (const badGeo of [
+        { q: ' ', nelat: 48, nelng: -122, swlat: 47, swlng: -123, per_page: 99 },
+        { q: ' ', nelat: 48, per_page: 99 },
+        { nelat: 48, per_page: 99 },
+        { nelat: 37, nelng: -120, swlat: 38, swlng: -121, per_page: 99 },
+      ]) {
+        const ctx = createMockContext({ errors: inaturalistFindPlaces.errors });
+        const log = ctx.log as MockContextLogger;
+        const parsed = inaturalistFindPlaces.input.parse(badGeo);
+        await expect(inaturalistFindPlaces.handler(parsed, ctx)).rejects.toMatchObject({
+          code: JsonRpcErrorCode.ValidationError,
+          data: { reason: 'invalid_geography' },
+        });
+        expect(log.calls.some((c) => c.msg.includes('Read limit clamped'))).toBe(false);
+
+        const result = await runToolContract(inaturalistFindPlaces, badGeo);
+        expect(result.isError).toBe(true);
+        expect(result.structuredContent).toMatchObject({
+          error: { data: { reason: 'invalid_geography' } },
+        });
+      }
+
+      expect(http.calls).toHaveLength(0);
+    } finally {
+      http.restore();
+    }
+  });
+
+  it('emits non-alphanumeric zero-hit notice (composed with clamp notice) instead of prefix advice when 0 places match', async () => {
+    const http = createFetchMock([
+      {
+        match: (req) => {
+          const url = new URL(req.url);
+          return (
+            url.origin === 'https://api.inaturalist.org' &&
+            url.pathname === '/v1/places/autocomplete'
+          );
+        },
+        respond: () => Response.json({ total_results: 0, page: 1, per_page: 10, results: [] }),
+      },
+    ]);
+    vi.mocked(getINaturalistService).mockReturnValue(
+      new INaturalistService({
+        userAgent: 'inaturalist-mcp-server/test (+https://example.test)',
+        minRequestIntervalMs: 0,
+        maxConcurrentRequests: 4,
+        dailyRequestBudget: 1000,
+      }),
+    );
+    http.install();
+    try {
+      const unclamped = await runToolContract(inaturalistFindPlaces, { q: '!!!' });
+      expect(unclamped.isError).toBeFalsy();
+      const unclampedNotice = (unclamped.structuredContent as { notice?: string }).notice ?? '';
+      expect(unclampedNotice).toContain('no letters or numbers');
+      expect(unclampedNotice).toContain('nelat');
+      expect(unclampedNotice).not.toContain('beginning of the official display name');
+      const unclampedText = unclamped.content.map((b) => ('text' in b ? b.text : '')).join('\n');
+      expect(unclampedText).toContain('no letters or numbers');
+
+      const clamped = await runToolContract(inaturalistFindPlaces, { q: '...', per_page: 25 });
+      expect(clamped.isError).toBeFalsy();
+      const clampedNotice = (clamped.structuredContent as { notice?: string }).notice ?? '';
+      expect(clampedNotice).toContain('per_page 25 was clamped to 20.');
+      expect(clampedNotice).toContain('no letters or numbers');
+
+      expect(http.calls).toHaveLength(2);
+    } finally {
+      http.restore();
+    }
   });
 });

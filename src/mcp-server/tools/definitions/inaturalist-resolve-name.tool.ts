@@ -15,6 +15,7 @@ import {
 import {
   blankAsUnset,
   emptyPageNotice,
+  HAS_ALPHANUMERIC,
   RESULT_WINDOW,
 } from '@/mcp-server/tools/observation-filters.js';
 import { inlineText, PhotoSchema, renderPhoto } from '@/mcp-server/tools/observation-record.js';
@@ -41,6 +42,8 @@ const NO_RECORD_MATCH =
   'No place, project, or observer matched that text. Try fewer words, or set type to any to search every record kind at once.';
 const NO_ANY_MATCH =
   'Nothing matched that text across taxa, places, projects, or observers. Try fewer words or a different spelling.';
+const NO_ALPHANUMERIC_MATCH =
+  'q contains no letters or numbers to match. Pass a name or identifier containing letters or digits.';
 
 function nameLimit(input: { type: string; page?: number | undefined; q: string }) {
   if (input.type !== 'taxon') return LIMIT_CAPS.recordSearch;
@@ -205,6 +208,13 @@ export const inaturalistResolveName = tool('inaturalist_resolve_name', {
         'Drop rank, or set type to taxon where the rank filter applies; list valid ranks with inaturalist_list_reference topic ranks.',
     },
     {
+      reason: 'blank_query',
+      code: JsonRpcErrorCode.ValidationError,
+      when: 'q contains only whitespace characters.',
+      recovery:
+        'Pass a non-empty name or numeric taxon id in q containing non-whitespace characters.',
+    },
+    {
       reason: 'rate_budget_exhausted',
       code: JsonRpcErrorCode.RateLimited,
       when: 'This server has spent its daily iNaturalist request budget for the current UTC day.',
@@ -218,6 +228,9 @@ export const inaturalistResolveName = tool('inaturalist_resolve_name', {
   async handler(input, ctx) {
     if (input.rank !== undefined && input.type !== 'taxon') {
       throw ctx.fail('rank_not_applicable', `rank does not apply to type "${input.type}".`);
+    }
+    if (input.q.trim() === '') {
+      throw ctx.fail('blank_query', 'q must contain at least one non-whitespace character.');
     }
 
     const { applied: limit, notice } = applyLimit(
@@ -243,14 +256,22 @@ export const inaturalistResolveName = tool('inaturalist_resolve_name', {
             ctx,
           );
 
-    ctx.enrich.total(result.total);
-
     /** Autocomplete can include related taxa past its per_page. A numeric ID has one result at most. */
     const numeric = input.type === 'taxon' && isNumericTaxonQuery(input.q);
     const currentPage = input.page ?? 1;
     const size = numeric ? 1 : limit;
-    const candidates = numeric && currentPage > 1 ? [] : result.candidates.slice(0, size);
-    const total = numeric ? Math.min(result.total, 1) : result.total;
+    const matchedSingleton = numeric
+      ? result.candidates
+          .slice(0, 1)
+          .filter((candidate) => input.rank === undefined || candidate.rank === input.rank)
+      : [];
+    const candidates = numeric
+      ? currentPage > 1
+        ? []
+        : matchedSingleton
+      : result.candidates.slice(0, size);
+    const total = numeric ? matchedSingleton.length : result.total;
+    ctx.enrich.total(total);
     const offset = (currentPage - 1) * size;
     const truncated = candidates.length > 0 && offset + candidates.length < total;
     ctx.enrich({ truncated, shown: candidates.length, cap: limit });
@@ -258,16 +279,15 @@ export const inaturalistResolveName = tool('inaturalist_resolve_name', {
     const emptyPage = candidates.length === 0 && total > 0 && input.page !== undefined;
     let recovery: string | undefined;
     if (emptyPage) {
-      recovery =
-        numeric && currentPage > 1
-          ? 'Numeric taxon IDs have at most one match. Request page 1, the first and last page.'
-          : emptyPageNotice({
-              page: currentPage,
-              perPage: limit,
-              sizeField: 'limit',
-              total,
-              noun: 'candidates',
-            });
+      recovery = numeric
+        ? 'Numeric taxon IDs have at most one match. Request page 1, the first and last page.'
+        : emptyPageNotice({
+            page: currentPage,
+            perPage: limit,
+            sizeField: 'limit',
+            total,
+            noun: 'candidates',
+          });
     } else if (truncated) {
       if (input.page === undefined && input.type === 'taxon') {
         recovery =
@@ -282,8 +302,9 @@ export const inaturalistResolveName = tool('inaturalist_resolve_name', {
     if (notice || recovery) ctx.enrich.notice([notice, recovery].filter(Boolean).join(' '));
     if (candidates.length > 0 || emptyPage) return { found: true, candidates };
 
-    const guidance =
-      input.type === 'any'
+    const guidance = !HAS_ALPHANUMERIC.test(input.q)
+      ? NO_ALPHANUMERIC_MATCH
+      : input.type === 'any'
         ? NO_ANY_MATCH
         : input.type !== 'taxon'
           ? NO_RECORD_MATCH
