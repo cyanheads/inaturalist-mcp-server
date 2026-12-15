@@ -68,15 +68,15 @@ The published [inaturalist-guide](./skills/inaturalist-guide/SKILL.md) covers id
 
 ### `inaturalist_resolve_name` <sub>tool</sub>
 
-- `q` plus `type`: `taxon` (default; word-start name matching or exact numeric ID, with optional `rank`) or `place` / `project` / `user` / `any` (scored cross-kind search with limited spelling tolerance). `limit` defaults to 10. Taxon suggestions and numeric lookups accept up to 30, explicit taxon name pages up to 500, and all other types up to 100
+- `q` plus `type`: `taxon` (default; word-start name matching or exact positive-integer numeric ID, with optional `rank` checked on numeric lookups too) or `place` / `project` / `user` / `any` (scored cross-kind search with limited spelling tolerance). Whitespace-only `q` fails as `blank_query`. `limit` defaults to 10. Taxon suggestions and numeric lookups accept up to 30, explicit taxon name pages up to 500, and all other types up to 100
 - Omit `page` for relevance-ranked suggestions. Explicit taxon name pages browse ascending taxon IDs from page 1; their multilingual match population can differ from autocomplete. Keep the limit fixed; `page × applied limit` must stay within 10,000. Numeric taxon IDs have one page
-- Each candidate carries `kind` and `id`, plus `login` on users, and `is_active` on taxa with `current_synonymous_taxon_ids` when the taxon is inactive. A true miss returns `found: false` with `guidance`; an empty page beyond matching records retains `found: true`. Every reply discloses `totalCount`, `truncated`, `shown`, and `cap`
+- Each candidate carries `kind` and `id`, plus `login` on users, and `is_active` on taxa with `current_synonymous_taxon_ids` when the taxon is inactive. A true miss returns `found: false` with `guidance` (including explicit guidance when `q` contains no letters or digits); an empty page beyond matching records retains `found: true`. Every reply discloses `totalCount`, `truncated`, `shown`, and `cap`
 
 ---
 
 ### `inaturalist_find_places` <sub>tool</sub>
 
-- Exactly one of `q` (display-name prefix or analyzed words) or all four of `nelat`, `nelng`, `swlat`, `swlng`, otherwise `invalid_geography`; `per_page` is forwarded on both arms, default 10, served maximum 20 per list. Strict mode accepts up to 30, then applies the same served ceiling
+- Exactly one of `q` (display-name prefix or analyzed words; whitespace-only fails as `blank_query`) or all four of `nelat`, `nelng`, `swlat`, `swlng`, otherwise `invalid_geography`; `per_page` is forwarded on both arms, default 10, served maximum 20 per list. Strict mode accepts up to 30, then applies the same served ceiling
 - `q` returns `places[]`, a box returns `standard[]` and `community[]`; each place carries `id`, `bbox`, `ancestor_place_ids`, `place_type`, `admin_level`, and `location`, with boundary polygons stripped
 - Name autocomplete has no pagination; narrow the text or use a smaller map area to explore further matches. `cap` is the applied size for names and twice that size for a box's two lists, including empty replies
 
@@ -84,22 +84,22 @@ The published [inaturalist-guide](./skills/inaturalist-guide/SKILL.md) covers id
 
 ### `inaturalist_search_observations` <sub>tool</sub>
 
-- One area form plus `taxon_id`, `d1`/`d2`, `quality_grade`, `captive`, `term_id`+`term_value_id`, `iconic_taxa`, `hrank`/`lrank`, `csi`, `threatened`/`native`/`introduced`/`endemic`, `user_id` or `user_login`, `ident_user_id`, `unobserved_by_user_id`, `project_id`, and `q`+`search_on`; applied `per_page` up to 200, default 10; optional `sounds` filters for audio-bearing records, while `include` expands `photos`, `annotations`, `sounds` (identification threads live on `inaturalist_get_observation`)
+- One area form plus `taxon_id`, `d1`/`d2`, `quality_grade`, `captive`, `term_id`+`term_value_id`, `iconic_taxa`, `hrank`/`lrank`, `csi`, `threatened`/`native`/`introduced`/`endemic`, `user_id` or `user_login`, `ident_user_id`, `unobserved_by_user_id`, `project_id`, and `q`+`search_on`; applied `per_page` up to 200, default 10; optional `sounds` filters for audio-bearing records, while `include` expands `photos`, `annotations`, `sounds`, `place_ids` (identification threads live on `inaturalist_get_observation`)
 - `page × applied per_page` must stay within 10,000. For longer walks, start with `order_by: "id"` and `order: "desc"`, then pass `next_cursor` as `cursor` without `page`. Returns `total_results` (a live estimate), `has_more`, and `applied_filters`
 - `license` / `photo_license` take the seven CC codes, OR-joined; `photo_license` matches any photo under the code, independent of the record's own `license_code`
 - Search returns the entire page, including each record’s `outlinks` (such as a GBIF occurrence for citation). Reduce `per_page` for smaller replies, especially when expanding media
 - `ident_taxon_id` matches **all** listed taxa across current, non-hidden identifications and their ancestors. One identification can match multiple IDs. `taxon_id` independently filters the assigned taxon
 - `expected_nearby` selects observations with a geomodel score of at least 1 (`true`) or below 1 (`false`). Omit it to include unscored observations. A low score alone establishes neither rarity nor misidentification
-- `acc_below` accepts positive fractional metres up to 2,147,483,647 and selects measured accuracy strictly below the threshold, excluding missing accuracy. `obscuration` accepts `obscured`, `private`, and `none`; it checks both observer and taxon geoprivacy, with `none` requiring both to be open/unset. `month` accepts observed calendar months 1–12
+- `acc_below` accepts positive fractional metres up to 2,147,483,647 and filters upstream measured accuracy strictly below the threshold, excluding missing accuracy; returned `coordinate.accuracy_m` reports public coordinate uncertainty (with a notice when any returned row is obscured, lacks public coordinates, or has `coordinate.accuracy_m >= acc_below`; add `obscuration: ["none"]` when open coordinates below the threshold are required). `obscuration` accepts `obscured`, `private`, and `none`; it checks both observer and taxon geoprivacy, with `none` requiring both to be open/unset. `month` accepts observed calendar months 1–12
 - `created_d1`/`created_d2` independently bound upload dates; `updated_since` accepts a calendar date or ISO datetime with timezone. `identifications` selects `most_agree`, `some_agree`, or `most_disagree`. Search, by-id records, and observation resources preserve nullable `created_at` and `updated_at` strings
 
 ---
 
 ### `inaturalist_get_observation` <sub>tool</sub>
 
-- Submit 1–100 `observation_id`s: duplicates are removed in first-seen order, the first ten distinct IDs are attempted in one upstream request, and the rest return in `deferred`; with limit clamping disabled, at most ten submitted IDs are accepted. `include` defaults to `["identifications"]`, with `comments`, `photos`, `annotations`, and `sounds` available
+- Submit 1–100 `observation_id`s: duplicates are removed in first-seen order, the first ten distinct IDs are attempted in one upstream request, and the rest return in `deferred`; with limit clamping disabled, at most ten submitted IDs are accepted. `include` defaults to `["identifications"]`, with `comments`, `photos`, `annotations`, `sounds`, and `place_ids` available
 - Resolved records come back in `observations` in request order, attempted misses in `unresolved`; fails as `not_found` only when none resolve and nothing is deferred. Adds `community_taxon`, `description`, and filled `observation_fields` (each with `datatype`, and the five-field `taxon` when upstream resolved a taxon-type value); strings remain complete, so detail replies have no universal byte ceiling
-- Identifications, comments, and observation fields are sorted by ascending id and share the `array_limit` budget (default 40, ceiling 1,500): each record keeps `min(array_limit, max(4, floor(array_limit / records returned)))` entries per array from `array_offset` and reports `*_total` beside `*_shown`; `next_array_offset` continues every array with the same ids and `include`; each identification and comment relays upstream's `hidden` flag, and `identifications_hidden` / `comments_hidden` count hidden entries over the whole array, the same on every page
+- Identifications, comments, and observation fields are sorted by ascending id and share the `array_limit` budget (default 40, ceiling 1,500): each record keeps `min(array_limit, max(4, floor(array_limit / records returned)))` entries per array from `array_offset` and reports `*_total` beside `*_shown`; `next_array_offset` continues every array with the same ids and `include`, and `max(0, <array>_total - array_limit)` (using the applied `array_limit`) fetches the newest entries of one array on a single-ID call; each identification and comment relays upstream's `hidden` flag, and `identifications_hidden` / `comments_hidden` count hidden entries over the whole array, the same on every page
 
 ---
 
@@ -116,11 +116,11 @@ The published [inaturalist-guide](./skills/inaturalist-guide/SKILL.md) covers id
 ### `inaturalist_get_histogram` <sub>tool</sub>
 
 - `interval`: `month_of_year` (default) or `week_of_year` for a seasonal curve, or `year` / `month` / `week` / `day` / `hour` for absolute dates; `date_field` `observed` (default) or `created`; `taxon_id` optional, and an annotation pair (Life Stage `1` = Larva `6`) or `iconic_taxa` narrows the curve
-- Returns up to 25,000 buckets in order, zeros included, with `truncated` / `shown` / `cap`. `total` sums every upstream bucket in the histogram window, including omitted rows; it is not an all-time taxon count. The row cap is no byte guarantee
+- Returns up to 25,000 buckets per slice from `bucket_offset` (default 0) in order, zeros included, with `next_bucket_offset` and `truncated` / `shown` / `cap`. `total` sums every upstream bucket in the histogram window, including omitted rows; it is not an all-time taxon count. The row cap is no byte guarantee
 - `d1`/`d2` bound observation dates; `created_d1`/`created_d2` separately bound upload dates. `date_field` selects which date is bucketed without changing either filter pair
 - Absolute intervals supply only the selected family's missing lower bound, anchored to its upper bound or today UTC: year/month subtract 100 calendar years, week 10 years, day one year, hour seven days. `applied_filters.window_start` discloses that effective start; no upper bound is added. Seasonal intervals have no generated start
 - For a zero total, check `window_start` first. To include older records, set an earlier `d1` for observation dates or `created_d1` for upload dates. The other date filter still applies
-- On truncation, follow the first-omitted-bucket guidance with other filters and upper bounds retained. Date-only continuation can overlap earlier or partial boundary buckets: deduplicate keys, preserve earlier counts, and never add or replace repeated counts. This cannot reconstruct complete boundary-bucket totals
+- On truncation, repeat the call with `bucket_offset` set to `next_bucket_offset`, retaining all other filters and upper bounds — and pass `window_start` explicitly as `d1` or `created_d1` when the start was generated, so the cached window continues cleanly without gaps or overlap
 - `user_id` or `user_login` selects an observer's sightings; `project_id` selects a project. Resolve either with `inaturalist_resolve_name`; an observer ID and login are mutually exclusive
 
 ---
@@ -146,7 +146,7 @@ The published [inaturalist-guide](./skills/inaturalist-guide/SKILL.md) covers id
 ### `inaturalist_get_taxon` <sub>tool</sub>
 
 - One `taxon_id`; an inactive taxon carries its successor ids in `current_synonymous_taxon_ids`, and each conservation listing carries `iucn` with its `iucn_code`; `sections` selects from `summary`, `taxonomy`, `children`, `conservation`, `photos`, `encyclopedia`, and an unknown name fails as `unknown_section`
-- `kind: "full"` carries the profile; `kind: "outline"` lists each section with its byte size when the profile overflows. A named section always comes back whole, so sum the outline's sizes before asking for several
+- `kind: "full"` carries the profile; `kind: "outline"` lists each section with its byte size when the profile overflows. When `summary` is omitted on an inactive taxon (either in `sections` or on an `outline`), `notice` discloses retirement and `current_synonymous_taxon_ids`. A named section always comes back whole, so sum the outline's sizes before asking for several
 
 ---
 
@@ -178,7 +178,7 @@ Agent-friendly output:
 
 - Applied defaults echoed: search, species counts, and histograms return `applied_filters` (research-grade and wild-only by default, plus any ordering a cursor forced); leaderboards echo `quality_grade` alone, take no `captive`, and count captive records too. `captive: true` selects captive or cultivated records only; `false` selects wild records only. Captive records are graded casual, so pair `true` with `"casual"` in `quality_grade`; without it a notice discloses the grade-inconsistent cohort
 - Zero-hit notices suggest filters to revisit and point to `inaturalist_list_reference` for vocabularies. A page past the end names the last page with results
-- Search, species counts, histograms, leaderboards, similar species and controlled-term usage retain the requested `taxon_id`. They report inactive IDs and known successors even when results are nonempty. If the status check fails, the results remain available with a notice
+- Search, species counts, histograms, leaderboards, similar species and controlled-term usage retain the requested `taxon_id`, reporting inactive IDs and known successors via a FIFO-paced, same-tenant coalesced supplemental check even when results are nonempty. Search, species counts, and histograms likewise check supplied `term_id` / `term_value_id` post-query against the cached `controlled_terms` vocabulary, disclosing cross-attribute values and unlisted IDs without rejecting valid unlisted pairs. If a supplemental check is skipped or fails, the primary results remain available with a notice
 - Truncation disclosed on every path: `truncated`, `shown`, and `cap`, plus `truncationCeiling` on descending rankings
 - Empty filter arrays are ignored with a notice; nonempty annotation values still require a nonempty attribute array. `include: []` retains its explicit expansion selection
 - An unknown `place_id` returns typed `unknown_place_id` guidance to resolve it with `inaturalist_find_places`

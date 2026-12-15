@@ -4,7 +4,7 @@ description: Use inaturalist_* tools to compare local wildlife records, chart an
 license: Apache-2.0
 metadata:
   author: "cyanheads"
-  version: "1.4"
+  version: "1.5"
 ---
 
 ## Scope
@@ -14,7 +14,7 @@ Use public iNaturalist sightings and community identifications for local species
 ## Identifiers
 
 - `inaturalist_resolve_name` returns typed candidates: taxon IDs, observer user IDs and logins, and project IDs. Check the candidate's kind, scientific name, and rank before using its ID; a common-name match alone may not identify the organism intended. Check `is_active` before following a taxon ID. If the ID is inactive, inspect `current_synonymous_taxon_ids` and confirm which successor covers the intended organism, especially after a split. An empty list means no recorded successor. An unavailable status leaves the question open. A successful lookup can still return sightings under a retired ID.
-- `inaturalist_find_places` returns place IDs with administrative context and containment information. Select the intended place before using it in another tool; similarly named places need not cover the same area.
+- `inaturalist_find_places` returns place IDs with administrative context and containment information. Select the intended place before using it in another tool; similarly named places need not cover the same area. When resolving a numeric `place_id` (such as from `include: ["place_ids"]`) through `inaturalist_resolve_name` with `type: "place"`, select the candidate whose `id` equals that `place_id`, because short numeric queries also match place names containing the digits.
 - `inaturalist_search_observations` returns observation IDs for `inaturalist_get_observation` and the observation resource. Species-count and similar-species results return taxon IDs for `inaturalist_get_taxon`.
 - `inaturalist_get_leaderboard` entries and observation records carry observer logins. Use a login directly for observer filtering, or resolve that user when a numeric ID is needed. An identifier's login names the contributor, not the observer of every record they identified.
 - `inaturalist_list_reference` supplies annotation attribute IDs and each attribute's value IDs. Its taxon-scoped observed usage also carries those pairs; retain both IDs together.
@@ -23,9 +23,9 @@ Use public iNaturalist sightings and community identifications for local species
 
 1. Before comparing counts, curves, and individual sightings, keep the area, date range, taxon, and quality selection consistent across tools that support them. Read the applied defaults. Tools have different filter surfaces; do not describe unmatched cohorts as the same population.
 2. Treat taxon rankings and histograms as records of sightings, not an exhaustive inventory or a measurement of organism abundance. A zero result establishes no matching records under the chosen filters, not biological absence. Check the selected place and taxon, defaults, and pagination notice before widening the search.
-3. Choose an annotation value from its returned parent attribute. Labels can repeat across attributes: an Egg value under Life Stage is distinct from an Egg value under Evidence of Presence. Empty taxon-scoped usage does not make the full controlled vocabulary invalid.
+3. Choose an annotation value from its returned parent attribute. Labels can repeat across attributes: an Egg value under Life Stage is distinct from an Egg value under Evidence of Presence. Empty taxon-scoped usage does not make the full controlled vocabulary invalid. Cross-attribute `term_value_id` selections and IDs unlisted in `controlled_terms` are disclosed in post-query notices rather than rejected up front, because upstream indexes some real annotation pairs outside `/controlled_terms`.
 4. Distinguish wild and captive cohorts. Where the tool accepts `captive`, false selects wild records and true selects captive or cultivated records only; true does not combine both groups. iNaturalist grades captive records casual, so pair `captive: true` with `"casual"` in `quality_grade`; without it the call returns only records whose grade disagrees with their captive flag, and a notice says so.
-5. Before describing identification agreement, inspect the community taxon, disagreement fields, and identification thread together. Compare total and shown counts before making claims about the whole thread; hidden identifications (`hidden: true`) stay in the thread and in `identifications_total`, so read `identifications_hidden` and say so when citing a hidden entry; when the returned thread is incomplete, follow `next_array_offset` as `array_offset` with the same ids and `include`, or raise `array_limit`. By-id identifications, comments, and observation fields are sorted by ascending `id`, which is creation order, so the newest entries sit at the end.
+5. Before describing identification agreement, inspect the community taxon, disagreement fields, and identification thread together. Compare total and shown counts before making claims about the whole thread; hidden identifications (`hidden: true`) stay in the thread and in `identifications_total`, so read `identifications_hidden` and say so when citing a hidden entry; when the returned thread is incomplete, follow `next_array_offset` as `array_offset` with the same ids and `include`, or raise `array_limit`. By-id identifications, comments, and observation fields are sorted by ascending `id`, which is creation order, so the newest entries sit at the end; for the tail of one array on a single-ID call, set `array_offset` to `max(0, <array>_total - array_limit)` using the applied `array_limit` (one array per call, since all three share `array_offset`).
 6. Check coverage before claiming a list is complete. Search returns a whole page. For long walks, start in descending ID order and follow `next_cursor`. Only `inaturalist_get_observation` can defer IDs beyond the first ten distinct attempts. Re-call with those `deferred` IDs and the same `include`. A contributor missing from the top-500 leaderboard may still have contributions. Counts can change between calls.
 
 ## Core chain
@@ -42,7 +42,7 @@ For what has been recorded in an area, start with `inaturalist_get_species_count
 
 Species counts rank leaf taxa, including hybrids and coarser identifications; subspecies roll up to their species. Read `total_results` as a taxon count, not species richness; the returned array is still named `species`.
 
-To investigate unexpected sightings, carry `expected_nearby: false` from the ranking into the observation search. Inspect location accuracy and identification evidence before drawing conclusions. The geomodel scores individual observations, so a taxon can appear in both rankings. Omit the filter for a baseline that includes unscored records.
+To investigate unexpected sightings, carry `expected_nearby: false` from the ranking into the observation search. Inspect location accuracy and identification evidence before drawing conclusions: `acc_below` filters upstream measured `positional_accuracy`, whereas returned `coordinate.accuracy_m` reports public uncertainty (kilometre-scale when obscured and omitted when private), so pair `acc_below` with `obscuration: ["none"]` when open points within the threshold are required. Request `include: ["place_ids"]` on search or by-id detail when public containing place IDs are needed. The geomodel scores individual observations, so a taxon can appear in both rankings. Omit the filter for a baseline that includes unscored records.
 
 For a particular life stage or reproductive state, resolve the organism, inspect `inaturalist_list_reference` controlled terms with taxon-scoped usage, and select the matching attribute/value pair before requesting the histogram or sightings. Use observation-date bucketing for phenology; upload-date bucketing answers a different question.
 
@@ -50,7 +50,7 @@ Annotation arrays are membership sets, not positional pairs: multiple attributes
 
 On histograms, `d1`/`d2` filter observation dates and `created_d1`/`created_d2` independently filter upload dates. `date_field` chooses the bucket date without changing either filter family; retain both families when comparing cohorts.
 
-For absolute curves, compare the disclosed effective window starts before comparing totals; a generated start can differ from the intended historical cohort. For an empty curve, try an earlier start on the bucketed date or switch to a seasonal interval. Check the other date range too. When continuing a truncated curve, retain other filters and upper bounds, deduplicate bucket keys, and preserve counts from earlier responses. Date-only continuation can produce partial boundary buckets and cannot reconstruct complete bucket totals; never sum overlapping replies' totals.
+For absolute curves, compare the disclosed effective window starts before comparing totals; a generated start can differ from the intended historical cohort. For an empty curve, try an earlier start on the bucketed date or switch to a seasonal interval. Check the other date range too. When a curve exceeds 25,000 buckets, repeat the call with `bucket_offset` set to `next_bucket_offset`, retaining all other filters and upper bounds — and pass the disclosed `window_start` explicitly as `d1` (or `created_d1` for `date_field: "created"`) when the start was generated, so subsequent slices stay pinned to the same window without gaps or overlap.
 
 ### Identification evidence
 
