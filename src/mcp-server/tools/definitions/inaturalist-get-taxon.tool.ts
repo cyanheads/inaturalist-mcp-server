@@ -21,6 +21,7 @@ import {
   TAXON_SUMMARY_KEYS,
   TaxonDocumentSchema,
 } from '@/mcp-server/tools/taxon-document.js';
+import { inactiveTaxonNotice } from '@/mcp-server/tools/taxon-status-notice.js';
 import { getINaturalistService } from '@/services/inaturalist/inaturalist-service.js';
 import type { ProjectedTaxonDocument } from '@/services/inaturalist/types.js';
 
@@ -105,7 +106,9 @@ export const inaturalistGetTaxon = tool('inaturalist_get_taxon', {
       .describe('Available sections and their byte sizes, largest first. Present on the outline.'),
     notice: OUTLINE_VARIANT.shape.notice
       .optional()
-      .describe('How to re-call for specific sections. Present on the outline.'),
+      .describe(
+        'Re-call guidance when the profile overflows to an outline, and inactive-taxon successor disclosure when summary is omitted.',
+      ),
   }),
 
   enrichment: {
@@ -185,10 +188,20 @@ export const inaturalistGetTaxon = tool('inaturalist_get_taxon', {
       return {
         ...selectSections(doc, keys, { alwaysKeep: [...TAXON_ALWAYS_KEEP] }),
         kind: 'full' as const,
+        ...(!doc.is_active && !requested.includes('summary')
+          ? { notice: inactiveTaxonNotice(doc.id, doc.current_synonymous_taxon_ids) }
+          : {}),
       };
     }
 
-    return outlineOnOverflow(doc, { extract: taxonSections });
+    const outlined = outlineOnOverflow(doc, { extract: taxonSections });
+    if (outlined.kind === 'outline' && !doc.is_active) {
+      return {
+        ...outlined,
+        notice: `${inactiveTaxonNotice(doc.id, doc.current_synonymous_taxon_ids)} ${outlined.notice}`,
+      };
+    }
+    return outlined;
   },
 
   // Each arm renders on field presence, independently — a selection carries only
@@ -198,6 +211,9 @@ export const inaturalistGetTaxon = tool('inaturalist_get_taxon', {
     ...(result.id === undefined
       ? []
       : [{ type: 'text' as const, text: renderTaxonDocument(result).join('\n') }]),
+    ...(!result.sections && result.notice
+      ? [{ type: 'text' as const, text: `> ${result.notice}` }]
+      : []),
     ...(result.sections
       ? formatOutline({
           kind: 'outline',

@@ -9,6 +9,7 @@
  */
 
 import { JsonRpcErrorCode } from '@cyanheads/mcp-ts-core/errors';
+import { validateDefinitions } from '@cyanheads/mcp-ts-core/linter';
 import {
   createFetchMock,
   createMockContext,
@@ -81,6 +82,20 @@ describe('advertised descriptions', () => {
     expect(field.safeParse(1.5).success).toBe(false);
     expect(field.safeParse(0).success).toBe(false);
     expect(field.safeParse(48662).success).toBe(true);
+  });
+
+  it('describes output.notice for both outline overflow and summary-omitted inactive taxa', () => {
+    const noticeDesc = inaturalistGetTaxon.output.shape.notice.description ?? '';
+    expect(noticeDesc).toMatch(/outline|re-call/i);
+    expect(noticeDesc).toMatch(/inactive/i);
+    expect(noticeDesc).toContain('summary');
+  });
+
+  it('passes mcp-ts-core definition linting with zero errors or warnings', () => {
+    const report = validateDefinitions({ tools: [inaturalistGetTaxon] });
+    expect(report.errors).toEqual([]);
+    expect(report.warnings).toEqual([]);
+    expect(report.passed).toBe(true);
   });
 });
 
@@ -229,7 +244,28 @@ describe('kind: full on a normal-sized document', () => {
 
     expect(result.kind).toBe('full');
     expect(result).toMatchObject({ id: 48662, name: 'Danaus plexippus' });
+    expect(result.notice).toBeUndefined();
     expect(getEnrichment(ctx).sections_applied).toEqual([]);
+  });
+
+  it('treats an empty sections array as a full-profile request with no notice on an inactive taxon', async () => {
+    fake.getTaxon.mockResolvedValue(
+      projectedTaxonDocument({
+        id: 5112,
+        name: 'Accipiter cooperii',
+        is_active: false,
+        current_synonymous_taxon_ids: [1579017],
+      }),
+    );
+    const result = await runToolContract(inaturalistGetTaxon, { taxon_id: 5112, sections: [] });
+    expect(result.isError).toBeFalsy();
+    expect(result.structuredContent).toMatchObject({
+      kind: 'full',
+      id: 5112,
+      is_active: false,
+      current_synonymous_taxon_ids: [1579017],
+    });
+    expect(result.structuredContent).not.toHaveProperty('notice');
   });
 });
 
@@ -359,12 +395,20 @@ describe('the sections re-call path', () => {
           is_active: false,
           current_synonymous_taxon_ids: [134693, 326296],
         });
+        expect(result.structuredContent).not.toHaveProperty('notice');
         expect(text).toContain(
           'is_active false · current_synonymous_taxon_ids 134693, 326296 (pass one as taxon_id for the current taxon)',
         );
       } else {
+        expect(result.structuredContent).not.toHaveProperty('is_active');
         expect(result.structuredContent).not.toHaveProperty('current_synonymous_taxon_ids');
-        expect(text).not.toContain('current_synonymous_taxon_ids');
+        expect(result.structuredContent).toMatchObject({
+          notice:
+            'taxon_id 21373 is inactive. current_synonymous_taxon_ids 134693, 326296 (pass one as taxon_id for the current taxon).',
+        });
+        expect(text).toContain(
+          '> taxon_id 21373 is inactive. current_synonymous_taxon_ids 134693, 326296 (pass one as taxon_id for the current taxon).',
+        );
       }
     },
   );
@@ -380,6 +424,266 @@ describe('the sections re-call path', () => {
     );
 
     expect(fake.getTaxon).toHaveBeenCalledTimes(2);
+  });
+});
+
+describe('inactive taxon disclosure when summary is omitted', () => {
+  it.each([
+    [
+      'single successor (Accipiter cooperii 5112)',
+      5112,
+      'Accipiter cooperii',
+      'species',
+      ['taxonomy'],
+      [1579017],
+      'taxon_id 5112 is inactive. current_synonymous_taxon_ids 1579017 (pass one as taxon_id for the current taxon).',
+    ],
+    [
+      'split successors (Bufo bufo 21373)',
+      21373,
+      'Bufo bufo',
+      'species',
+      ['children'],
+      [134693, 326296],
+      'taxon_id 21373 is inactive. current_synonymous_taxon_ids 134693, 326296 (pass one as taxon_id for the current taxon).',
+    ],
+    [
+      'empty successor list (Datura innoxia 1522336)',
+      1522336,
+      'Datura innoxia',
+      'complex',
+      ['taxonomy'],
+      [],
+      'taxon_id 1522336 is inactive. current_synonymous_taxon_ids none recorded.',
+    ],
+    [
+      'null successor list',
+      5112,
+      'Accipiter cooperii',
+      'species',
+      ['taxonomy'],
+      null,
+      'taxon_id 5112 is inactive. current_synonymous_taxon_ids unavailable.',
+    ],
+  ] as const)(
+    'discloses %s in output.notice on both surfaces with 1 upstream request and no summary keys',
+    async (_label, id, name, rank, sections, successors, expectedNotice) => {
+      const http = createFetchMock([
+        {
+          match: `https://api.inaturalist.org/v1/taxa/${id}`,
+          respond: () =>
+            Response.json({
+              total_results: 1,
+              results: [
+                rawTaxonDocument({
+                  id,
+                  name,
+                  rank,
+                  is_active: false,
+                  current_synonymous_taxon_ids: successors === null ? null : [...successors],
+                }),
+              ],
+            }),
+        },
+      ]);
+      vi.mocked(getINaturalistService).mockReturnValue(
+        new INaturalistService({
+          userAgent: 'test',
+          minRequestIntervalMs: 0,
+          maxConcurrentRequests: 4,
+          dailyRequestBudget: 10,
+        }),
+      );
+      http.install();
+      try {
+        const result = await runToolContract(inaturalistGetTaxon, {
+          taxon_id: id,
+          sections: [...sections],
+        });
+        expect(result.isError).toBeFalsy();
+        expect(http.calls).toHaveLength(1);
+        expect(result.structuredContent).not.toHaveProperty('is_active');
+        expect(result.structuredContent).not.toHaveProperty('current_synonymous_taxon_ids');
+        expect(result.structuredContent).toMatchObject({
+          kind: 'full',
+          id,
+          name,
+          rank,
+          notice: expectedNotice,
+        });
+        const text = (result.content ?? [])
+          .map((block) => ('text' in block ? block.text : ''))
+          .join('\n');
+        expect(text).toContain(`> ${expectedNotice}`);
+        expect(text.match(new RegExp(`taxon_id ${id} is inactive`, 'g'))).toHaveLength(1);
+      } finally {
+        http.restore();
+      }
+    },
+  );
+
+  it('omits notice when the taxon is active or when summary is included in sections', async () => {
+    const http = createFetchMock([
+      {
+        match: 'https://api.inaturalist.org/v1/taxa/48662',
+        respond: () =>
+          Response.json({
+            total_results: 1,
+            results: [
+              rawTaxonDocument({ id: 48662, is_active: true, current_synonymous_taxon_ids: null }),
+            ],
+          }),
+      },
+      {
+        match: 'https://api.inaturalist.org/v1/taxa/5112',
+        respond: () =>
+          Response.json({
+            total_results: 1,
+            results: [
+              rawTaxonDocument({
+                id: 5112,
+                name: 'Accipiter cooperii',
+                is_active: false,
+                current_synonymous_taxon_ids: [1579017],
+              }),
+            ],
+          }),
+      },
+    ]);
+    vi.mocked(getINaturalistService).mockReturnValue(
+      new INaturalistService({
+        userAgent: 'test',
+        minRequestIntervalMs: 0,
+        maxConcurrentRequests: 4,
+        dailyRequestBudget: 10,
+      }),
+    );
+    http.install();
+    try {
+      const activeRes = await runToolContract(inaturalistGetTaxon, {
+        taxon_id: 48662,
+        sections: ['taxonomy'],
+      });
+      expect(activeRes.isError).toBeFalsy();
+      expect(activeRes.structuredContent).not.toHaveProperty('notice');
+      expect(JSON.stringify(activeRes.content)).not.toContain('is inactive');
+
+      const withSummaryRes = await runToolContract(inaturalistGetTaxon, {
+        taxon_id: 5112,
+        sections: ['summary', 'taxonomy'],
+      });
+      expect(withSummaryRes.isError).toBeFalsy();
+      expect(withSummaryRes.structuredContent).not.toHaveProperty('notice');
+      expect(withSummaryRes.structuredContent).toMatchObject({
+        is_active: false,
+        current_synonymous_taxon_ids: [1579017],
+      });
+      expect(http.calls).toHaveLength(2);
+    } finally {
+      http.restore();
+    }
+  });
+
+  it('composes the inactive notice once on an overflow outline and reuses the 6 h cache on section re-call', async () => {
+    const oversizedStatuses = Array.from({ length: 300 }, (_, i) => ({
+      status: `Status text ${i} — a longer authority-specific description of concern level`,
+      authority: `Authority Body Number ${i}`,
+      iucn: 30,
+      url: `https://example.test/conservation/status/${i}`,
+      place: { name: `Place Region ${i}`, display_name: `Place Region ${i}` },
+    }));
+    const http = createFetchMock([
+      {
+        match: 'https://api.inaturalist.org/v1/taxa/5112',
+        respond: () =>
+          Response.json({
+            total_results: 1,
+            results: [
+              rawTaxonDocument({
+                id: 5112,
+                name: 'Accipiter cooperii',
+                is_active: false,
+                current_synonymous_taxon_ids: [1579017],
+                conservation_statuses: oversizedStatuses,
+              }),
+            ],
+          }),
+      },
+      {
+        match: 'https://api.inaturalist.org/v1/taxa/48662',
+        respond: () =>
+          Response.json({
+            total_results: 1,
+            results: [
+              rawTaxonDocument({
+                id: 48662,
+                is_active: true,
+                current_synonymous_taxon_ids: null,
+                conservation_statuses: oversizedStatuses,
+              }),
+            ],
+          }),
+      },
+    ]);
+    vi.mocked(getINaturalistService).mockReturnValue(
+      new INaturalistService({
+        userAgent: 'test',
+        minRequestIntervalMs: 0,
+        maxConcurrentRequests: 4,
+        dailyRequestBudget: 10,
+      }),
+    );
+    http.install();
+    try {
+      const outlineRes = await runToolContract(inaturalistGetTaxon, { taxon_id: 5112 });
+      expect(outlineRes.isError).toBeFalsy();
+      const expectedPrefix =
+        'taxon_id 5112 is inactive. current_synonymous_taxon_ids 1579017 (pass one as taxon_id for the current taxon).';
+      expect(outlineRes.structuredContent).toMatchObject({
+        kind: 'outline',
+        notice: expect.stringContaining(`${expectedPrefix} Record too large to inline.`),
+      });
+      const outlineText = (outlineRes.content ?? [])
+        .map((block) => ('text' in block ? block.text : ''))
+        .join('\n');
+      expect(outlineText.match(/taxon_id 5112 is inactive/g)).toHaveLength(1);
+      expect(outlineText).toContain('Record too large to inline.');
+      expect(http.calls).toHaveLength(1);
+
+      // On a shared tenant state, outline -> sections:["taxonomy"] re-call shares 1 upstream fetch.
+      const sharedCtx = createMockContext({ errors: inaturalistGetTaxon.errors });
+      const firstOutline = await inaturalistGetTaxon.handler(
+        inaturalistGetTaxon.input.parse({ taxon_id: 5112 }),
+        sharedCtx,
+      );
+      expect(firstOutline.kind).toBe('outline');
+      expect(http.calls).toHaveLength(2);
+      const recall = await inaturalistGetTaxon.handler(
+        inaturalistGetTaxon.input.parse({ taxon_id: 5112, sections: ['taxonomy'] }),
+        sharedCtx,
+      );
+      expect(recall).toMatchObject({
+        kind: 'full',
+        id: 5112,
+        notice: expectedPrefix,
+      });
+      const recallText = (inaturalistGetTaxon.format?.(recall) ?? [])
+        .map((block) => ('text' in block ? block.text : ''))
+        .join('\n');
+      expect(recallText).toContain(`> ${expectedPrefix}`);
+      expect(http.calls).toHaveLength(2);
+
+      // Active oversized taxon keeps the plain outline notice without an inactive prefix.
+      const activeOutline = await runToolContract(inaturalistGetTaxon, { taxon_id: 48662 });
+      expect(activeOutline.isError).toBeFalsy();
+      expect(activeOutline.structuredContent).toMatchObject({
+        kind: 'outline',
+        notice: expect.stringMatching(/^Record too large to inline\./),
+      });
+      expect(JSON.stringify(activeOutline.content)).not.toContain('is inactive');
+    } finally {
+      http.restore();
+    }
   });
 });
 
