@@ -2,6 +2,10 @@
 
 All notable changes to this project. Each entry links to its full per-version file in [changelog/](changelog/).
 
+## [0.5.0](changelog/0.5.x/0.5.0.md) — 2026-12-19
+
+Search current and withdrawn identifications and filter contributor rankings by annotation, month and captive status.
+
 ## [0.4.1](changelog/0.4.x/0.4.1.md) — 2026-12-15
 
 FIFO supplemental pacing with post-query annotation checks, in-process histogram bucket slicing, opt-in observation place_ids, blank_query validation, and retired-taxon and accuracy notices.
