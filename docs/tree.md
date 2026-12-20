@@ -1,6 +1,6 @@
 # inaturalist-mcp-server - Directory Structure
 
-Generated on: 2026-12-15 01:02:29
+Generated on: 2026-12-20 01:48:10
 
 ```text
 inaturalist-mcp-server/
@@ -160,6 +160,7 @@ inaturalist-mcp-server/
 │   │       │   ├── inaturalist-get-taxon.tool.ts
 │   │       │   ├── inaturalist-list-reference.tool.ts
 │   │       │   ├── inaturalist-resolve-name.tool.ts
+│   │       │   ├── inaturalist-search-identifications.tool.ts
 │   │       │   └── inaturalist-search-observations.tool.ts
 │   │       ├── limit-policy.ts
 │   │       ├── observation-filters.ts
@@ -199,9 +200,11 @@ inaturalist-mcp-server/
 │   │       │   ├── inaturalist-get-taxon.tool.test.ts
 │   │       │   ├── inaturalist-list-reference.tool.test.ts
 │   │       │   ├── inaturalist-resolve-name.tool.test.ts
+│   │       │   ├── inaturalist-search-identifications.tool.test.ts
 │   │       │   └── inaturalist-search-observations.tool.test.ts
 │   │       ├── observation-filters.test.ts
 │   │       ├── observation-record.test.ts
+│   │       ├── place-and-leaderboard-queries.test.ts
 │   │       ├── quality-grade-compatibility.test.ts
 │   │       ├── query-contracts.test.ts
 │   │       ├── ranking-limits.test.ts

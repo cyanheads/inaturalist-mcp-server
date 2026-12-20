@@ -4,7 +4,7 @@ description: Use inaturalist_* tools to compare local wildlife records, chart an
 license: Apache-2.0
 metadata:
   author: "cyanheads"
-  version: "1.5"
+  version: "1.6"
 ---
 
 ## Scope
@@ -14,8 +14,9 @@ Use public iNaturalist sightings and community identifications for local species
 ## Identifiers
 
 - `inaturalist_resolve_name` returns typed candidates: taxon IDs, observer user IDs and logins, and project IDs. Check the candidate's kind, scientific name, and rank before using its ID; a common-name match alone may not identify the organism intended. Check `is_active` before following a taxon ID. If the ID is inactive, inspect `current_synonymous_taxon_ids` and confirm which successor covers the intended organism, especially after a split. An empty list means no recorded successor. An unavailable status leaves the question open. A successful lookup can still return sightings under a retired ID.
-- `inaturalist_find_places` returns place IDs with administrative context and containment information. Select the intended place before using it in another tool; similarly named places need not cover the same area. When resolving a numeric `place_id` (such as from `include: ["place_ids"]`) through `inaturalist_resolve_name` with `type: "place"`, select the candidate whose `id` equals that `place_id`, because short numeric queries also match place names containing the digits.
+- For a named area, check the bounds and ancestry from `inaturalist_find_places` before selecting a match. For observation `place_ids`, pass the numbers directly as `place_id` to the same tool. Group by `admin_level` (20 for county) where published. A community place can overlap several administrative areas.
 - `inaturalist_search_observations` returns observation IDs for `inaturalist_get_observation` and the observation resource. Species-count and similar-species results return taxon IDs for `inaturalist_get_taxon`.
+- To search within the jurisdiction of a conservation listing, carry its `place_id` from `inaturalist_get_taxon` into search or species counts with `csi`. Those filters also match global listings. A null ID gives no local jurisdiction to filter by.
 - `inaturalist_get_leaderboard` entries and observation records carry observer logins. Use a login directly for observer filtering, or resolve that user when a numeric ID is needed. An identifier's login names the contributor, not the observer of every record they identified.
 - `inaturalist_list_reference` supplies annotation attribute IDs and each attribute's value IDs. Its taxon-scoped observed usage also carries those pairs; retain both IDs together.
 
@@ -24,9 +25,9 @@ Use public iNaturalist sightings and community identifications for local species
 1. Before comparing counts, curves, and individual sightings, keep the area, date range, taxon, and quality selection consistent across tools that support them. Read the applied defaults. Tools have different filter surfaces; do not describe unmatched cohorts as the same population.
 2. Treat taxon rankings and histograms as records of sightings, not an exhaustive inventory or a measurement of organism abundance. A zero result establishes no matching records under the chosen filters, not biological absence. Check the selected place and taxon, defaults, and pagination notice before widening the search.
 3. Choose an annotation value from its returned parent attribute. Labels can repeat across attributes: an Egg value under Life Stage is distinct from an Egg value under Evidence of Presence. Empty taxon-scoped usage does not make the full controlled vocabulary invalid. Cross-attribute `term_value_id` selections and IDs unlisted in `controlled_terms` are disclosed in post-query notices rather than rejected up front, because upstream indexes some real annotation pairs outside `/controlled_terms`.
-4. Distinguish wild and captive cohorts. Where the tool accepts `captive`, false selects wild records and true selects captive or cultivated records only; true does not combine both groups. iNaturalist grades captive records casual, so pair `captive: true` with `"casual"` in `quality_grade`; without it the call returns only records whose grade disagrees with their captive flag, and a notice says so.
+4. Distinguish wild and captive cohorts. Where the tool accepts `captive`, false selects wild records and true selects captive or cultivated records only; true does not combine both groups. iNaturalist grades captive records casual, so pair `captive: true` with `"casual"` in `quality_grade`; without it the call returns only records whose grade disagrees with their captive flag, and a notice says so. Leaderboards default to wild records. Use `captive: null` for a combined ranking. Adding two separate rankings can double-count contributors.
 5. Before describing identification agreement, inspect the community taxon, disagreement fields, and identification thread together. Compare total and shown counts before making claims about the whole thread; hidden identifications (`hidden: true`) stay in the thread and in `identifications_total`, so read `identifications_hidden` and say so when citing a hidden entry; when the returned thread is incomplete, follow `next_array_offset` as `array_offset` with the same ids and `include`, or raise `array_limit`. By-id identifications, comments, and observation fields are sorted by ascending `id`, which is creation order, so the newest entries sit at the end; for the tail of one array on a single-ID call, set `array_offset` to `max(0, <array>_total - array_limit)` using the applied `array_limit` (one array per call, since all three share `array_offset`).
-6. Check coverage before claiming a list is complete. Search returns a whole page. For long walks, start in descending ID order and follow `next_cursor`. Only `inaturalist_get_observation` can defer IDs beyond the first ten distinct attempts. Re-call with those `deferred` IDs and the same `include`. A contributor missing from the top-500 leaderboard may still have contributions. Counts can change between calls.
+6. Check coverage before claiming a list is complete. Search returns a whole page. For long walks, start in descending ID order and follow `next_cursor`. For `deferred` IDs, repeat the lookup with just those IDs, keeping the same `include` for observation detail. Place lookup attempts 50 distinct IDs per call and observation lookup attempts ten. A contributor missing from the top-500 leaderboard may still have contributions. Counts can change between calls.
 
 ## Core chain
 
@@ -42,7 +43,7 @@ For what has been recorded in an area, start with `inaturalist_get_species_count
 
 Species counts rank leaf taxa, including hybrids and coarser identifications; subspecies roll up to their species. Read `total_results` as a taxon count, not species richness; the returned array is still named `species`.
 
-To investigate unexpected sightings, carry `expected_nearby: false` from the ranking into the observation search. Inspect location accuracy and identification evidence before drawing conclusions: `acc_below` filters upstream measured `positional_accuracy`, whereas returned `coordinate.accuracy_m` reports public uncertainty (kilometre-scale when obscured and omitted when private), so pair `acc_below` with `obscuration: ["none"]` when open points within the threshold are required. Request `include: ["place_ids"]` on search or by-id detail when public containing place IDs are needed. The geomodel scores individual observations, so a taxon can appear in both rankings. Omit the filter for a baseline that includes unscored records.
+To investigate unexpected sightings, carry `expected_nearby: false` from the ranking into the observation search. Inspect location accuracy and identification evidence before drawing conclusions: `acc_below` filters upstream measured `positional_accuracy`, whereas returned `coordinate.accuracy_m` reports public uncertainty (kilometre-scale when obscured and omitted when private), and even open records can exceed the threshold. For a strict public cutoff, request `obscuration: ["none"]`, then keep only open rows with a known `coordinate.accuracy_m` below the threshold. Request `include: ["place_ids"]` on search or by-id detail when public containing place IDs are needed. The geomodel scores individual observations, so a taxon can appear in both rankings. Omit the filter for a baseline that includes unscored records.
 
 For a particular life stage or reproductive state, resolve the organism, inspect `inaturalist_list_reference` controlled terms with taxon-scoped usage, and select the matching attribute/value pair before requesting the histogram or sightings. Use observation-date bucketing for phenology; upload-date bucketing answers a different question.
 
@@ -60,9 +61,15 @@ To inspect the pair, pass the starting ID and the candidate ID to `inaturalist_s
 
 Read the matching threads with `inaturalist_get_observation`. One identification can satisfy both a taxon and its ancestor. The ranking alone cannot tell you which identification came first, whether anyone corrected it, or how similar the organisms look.
 
+For withdrawn proposals, use `inaturalist_search_identifications` with `current: false`, the candidate as `taxon_id` and the assigned taxon as `observation_taxon_id`. Follow `observation.id` into the thread to check the sequence. A withdrawal alone does not establish why the identifier changed their mind.
+
+On casual observations, inspect `quality_metrics` for votes disputing location or date before citing a sighting as evidence for a site or season. An empty list means nobody voted. If the votes are unavailable, leave the reason for the grade open.
+
 ### Local contributors and source context
 
 Use `inaturalist_get_leaderboard` to distinguish observation activity from identification activity. Follow a returned login into observer-filtered searches or species counts when the question concerns that person's sightings; identifier activity does not mean that person observed the records.
+
+To examine the proposals behind an identifier’s ranking, pass their login as `user_login` to `inaturalist_search_identifications`. Use `include_category_counts` for a breakdown and `category` to inspect individual proposals. Keep the identification dates separate from the observation dates. Counts of proposals and counts of sightings answer different questions.
 
 Histogram and both leaderboard kinds accept an observer (`user_id` or `user_login`) and `project_id`. Carry those selectors into supported tools when comparing cohorts. On observers, the observer selector returns that person's own row; on identifiers it ranks people who identified that observer's sightings, rather than identifications authored by that observer.
 
