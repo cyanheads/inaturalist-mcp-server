@@ -35,6 +35,25 @@ import {
 import { markdownNodes, markdownText } from '../../helpers/rendering-commonmark.js';
 
 describe('literal relay characterization', () => {
+  it('keeps withdrawn, uncategorized proposals distinct from current ones', () => {
+    const lines = renderObservation(
+      projectedObservation({
+        identifications: [
+          projectedIdentification({
+            current: false,
+            category: null,
+            disagreement: null,
+            body: '> *withdrawn*',
+          }),
+        ],
+      }),
+    );
+    const text = markdownText(lines.join('\n'));
+    expect(text).toContain('category not recorded');
+    expect(text).toContain('current: false');
+    expect(text).toContain('disagreement: not recorded');
+    expect(text).toContain('> *withdrawn*');
+  });
   it('keeps the structured record and omitted expansion state unchanged while rendering', () => {
     const observation = projectedObservation({ observer: 'literal &amp; <b>observer</b>' });
     const before = structuredClone(observation);
@@ -86,8 +105,18 @@ describe('search schema fragment', () => {
     expect(text).toContain('updated_at: null');
   });
 
-  it('exports a schema omitting exactly the fourteen unreachable detail fields', async () => {
+  it('omits quality votes from search and renders unfamiliar codes literally on detail', () => {
+    const raw = { id: 7, quality_metrics: [{ metric: '*future*', agree: true }] };
+    expect(projectObservation(raw)).not.toHaveProperty('quality_metrics');
+    const detail = projectObservation(raw, { detail: true });
+    expect(markdownText(renderObservation(detail).join('\n'))).toContain(
+      '*future* 1 agree / 0 disagree',
+    );
+  });
+
+  it('exports a schema omitting exactly the fifteen unreachable detail fields', async () => {
     const detailFields = [
+      'quality_metrics',
       'identifications',
       'identifications_total',
       'identifications_shown',

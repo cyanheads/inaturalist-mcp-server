@@ -219,7 +219,9 @@ export const ObservationSchema = z
       ),
     quality_grade: z
       .enum(QUALITY_GRADES)
-      .describe('Identification confidence tier: research, needs_id, or casual.'),
+      .describe(
+        'Upstream grade of research, needs_id, or casual. Data-quality votes in inaturalist_get_observation quality_metrics can help explain a casual grade.',
+      ),
     license_code: z
       .string()
       .nullable()
@@ -268,7 +270,22 @@ export const ObservationSchema = z
       .array(z.number())
       .optional()
       .describe(
-        'Upstream public containing place IDs when "place_ids" was included; empty when the record carries no public location. When resolving a numeric place_id with inaturalist_resolve_name (type: "place"), select the candidate whose id equals that place_id, because short numeric queries also match place names containing the number.',
+        'Upstream public containing place IDs when "place_ids" was included; empty when the record carries no public location. Pass these IDs as place_id to inaturalist_find_places for exact matches. When resolving a numeric place_id with inaturalist_resolve_name (type: "place"), select the candidate whose id equals that place_id, because short numeric queries also match place names containing the number.',
+      ),
+    quality_metrics: z
+      .array(
+        z
+          .object({
+            metric: z.string().describe('Upstream data-quality criterion.'),
+            agree: z.int().nonnegative().describe('Votes in agreement.'),
+            disagree: z.int().nonnegative().describe('Votes in disagreement.'),
+          })
+          .describe('Vote counts for one data-quality criterion.'),
+      )
+      .nullable()
+      .optional()
+      .describe(
+        'Community votes by criterion in first-seen order, independent of thread pagination. Empty means no votes. Null means unavailable.',
       ),
     identifications: z
       .array(IdentificationSchema)
@@ -349,6 +366,7 @@ export const ObservationSchema = z
 
 /** Search emits the shared record and media expansions, without detail/thread arms. */
 export const SearchObservationSchema = ObservationSchema.omit({
+  quality_metrics: true,
   identifications: true,
   identifications_total: true,
   identifications_shown: true,
@@ -419,7 +437,52 @@ export function blockquote(text: string): string[] {
   return encoded.split('\n').map((line) => `> ${line}`);
 }
 
-function taxonLine(taxon: TaxonSummaryOutput): string {
+/** Search may omit flags that are required booleans on the thread surface. */
+export const SearchIdentificationSchema = IdentificationSchema.extend({
+  current: IdentificationSchema.shape.current
+    .nullable()
+    .describe('Whether the proposal is current, or null if unavailable.'),
+  from_vision: IdentificationSchema.shape.from_vision
+    .nullable()
+    .describe('Whether the proposal came from image recognition, or null if unavailable.'),
+  observation: z
+    .object({
+      id: z.number().describe('Observation ID for inaturalist_get_observation.'),
+      taxon: TaxonSummarySchema.nullable().describe('Taxon assigned to the observation.'),
+      quality_grade: z.string().nullable().describe('Observation quality grade.'),
+    })
+    .nullable()
+    .describe('Associated observation, or null if unavailable.'),
+});
+
+/** Render the proposal and quote its complete note independently of the assigned taxon. */
+export function renderIdentification(
+  identification: z.infer<typeof IdentificationSchema> | z.infer<typeof SearchIdentificationSchema>,
+): string[] {
+  const lines: string[] = [];
+  const taxon = identification.taxon
+    ? taxonLine(identification.taxon)
+    : 'no taxon on this identification';
+  const flags = [
+    inlineText(identification.category ?? 'category not recorded'),
+    `disagreement: ${identification.disagreement ?? 'not recorded'}`,
+    `from image classifier: ${identification.from_vision ?? 'not recorded'}`,
+    `current: ${identification.current ?? 'not recorded'}`,
+    ...(identification.hidden === undefined ? [] : [`hidden: ${identification.hidden}`]),
+    `id ${identification.id}`,
+    inlineText(identification.created_at ?? 'no timestamp'),
+  ];
+  lines.push(
+    `- **${inlineText(identification.by ?? 'unknown identifier')}** → ${taxon} — ${flags.join(' · ')}`,
+  );
+  if (identification.body) lines.push(...blockquote(identification.body));
+  else if ('observation' in identification)
+    lines.push(identification.body === '' ? 'Empty note.' : 'No note recorded.');
+  return lines;
+}
+
+/** Render every field of a projected taxon summary. */
+export function taxonLine(taxon: TaxonSummaryOutput): string {
   const common = inlineText(taxon.common_name ?? 'no common name');
   const scientific = inlineText(taxon.name ?? 'name not recorded');
   const rank = inlineText(taxon.rank ?? 'rank not recorded');
@@ -521,6 +584,16 @@ export function renderObservation(observation: ObservationOutput, arrayOffset = 
   lines.push(
     `**Status:** ${observation.quality_grade} · captive: ${observation.captive} · geoprivacy ${inlineText(observation.geoprivacy ?? 'not set')} · taxon_geoprivacy ${inlineText(observation.taxon_geoprivacy ?? 'not set')} · ${licenceLabel(observation.license_code)}`,
   );
+  const votes = observation.quality_metrics;
+  if (votes !== undefined) {
+    const summary = votes
+      ?.map(
+        ({ metric, agree, disagree }) =>
+          `${inlineText(metric)} ${agree} agree / ${disagree} disagree`,
+      )
+      .join(' · ');
+    lines.push(`**Data-quality votes:** ${votes === null ? 'unavailable' : summary || 'none'}`);
+  }
   lines.push(
     `**Identifications:** ${observation.identifications_count} agreeing or disagreeing with the community taxon (${observation.agreements} agree · ${observation.disagreements} disagree) — upstream’s tally, not the thread size · community_taxon_id ${observation.community_taxon_id ?? 'none yet'}`,
   );
@@ -620,22 +693,7 @@ export function renderObservation(observation: ObservationOutput, arrayOffset = 
         `**identifications_hidden:** ${observation.identifications_hidden} — hidden entries across the whole thread, the same on every page`,
       );
     for (const identification of identifications) {
-      const taxon = identification.taxon
-        ? taxonLine(identification.taxon)
-        : 'no taxon on this identification';
-      const flags = [
-        inlineText(identification.category ?? 'category not recorded'),
-        `disagreement: ${identification.disagreement ?? 'not recorded'}`,
-        `from image classifier: ${identification.from_vision}`,
-        `current: ${identification.current}`,
-        ...(identification.hidden === undefined ? [] : [`hidden: ${identification.hidden}`]),
-        `id ${identification.id}`,
-        inlineText(identification.created_at ?? 'no timestamp'),
-      ];
-      lines.push(
-        `- **${inlineText(identification.by ?? 'unknown identifier')}** → ${taxon} — ${flags.join(' · ')}`,
-      );
-      if (identification.body) lines.push(...blockquote(identification.body));
+      lines.push(...renderIdentification(identification));
     }
   }
 

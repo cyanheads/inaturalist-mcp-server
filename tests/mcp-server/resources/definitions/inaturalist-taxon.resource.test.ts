@@ -11,6 +11,7 @@ import { createMockContext } from '@cyanheads/mcp-ts-core/testing';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { inaturalistTaxonResource } from '@/mcp-server/resources/definitions/inaturalist-taxon.resource.js';
 import { getINaturalistService } from '@/services/inaturalist/inaturalist-service.js';
+import { projectTaxonDocument } from '@/services/inaturalist/projections.js';
 import {
   asService,
   createFakeService,
@@ -32,6 +33,22 @@ beforeEach(() => {
 });
 
 describe('happy path', () => {
+  it('returns normalized article links on the full document', async () => {
+    fake.getTaxon.mockResolvedValue(
+      projectTaxonDocument({
+        id: 121519,
+        wikipedia_url: 'https://en.wikipedia.org/wiki/Bombus affinis',
+      }),
+    );
+    const result = await inaturalistTaxonResource.handler(
+      { taxon_id: '121519' },
+      createMockContext({ errors: inaturalistTaxonResource.errors }),
+    );
+    expect(inaturalistTaxonResource.output?.parse(result).encyclopedia.wikipedia_url).toBe(
+      'https://en.wikipedia.org/wiki/Bombus_affinis',
+    );
+  });
+
   it('retains literal HTML, entities, and separators in its JSON representation', async () => {
     const summary = '  <b>literal</b> &amp;\r\n\nend\n';
     const doc = projectedTaxonDocument({
@@ -58,12 +75,13 @@ describe('happy path', () => {
       iucn: 30,
       iucn_code: 'VU' as const,
       place: 'Washington, US',
+      place_id: 46,
       url: null,
     };
     const doc = projectedTaxonDocument({
       conservation: {
         statuses: [listing, { ...listing, iucn: 35, iucn_code: null }],
-        global_status: { ...listing, place: null },
+        global_status: { ...listing, place: null, place_id: null },
       },
     });
     fake.getTaxon.mockResolvedValue(doc);
@@ -75,10 +93,10 @@ describe('happy path', () => {
     expect(parsed).toMatchObject({
       conservation: {
         statuses: [
-          { iucn: 30, iucn_code: 'VU' },
+          { iucn: 30, iucn_code: 'VU', place_id: 46 },
           { iucn: 35, iucn_code: null },
         ],
-        global_status: { iucn: 30, iucn_code: 'VU' },
+        global_status: { iucn: 30, iucn_code: 'VU', place_id: null },
       },
     });
   });

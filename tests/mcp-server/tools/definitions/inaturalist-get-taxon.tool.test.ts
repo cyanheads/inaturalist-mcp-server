@@ -17,11 +17,13 @@ import {
   runToolContract,
 } from '@cyanheads/mcp-ts-core/testing';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { inaturalistTaxonResource } from '@/mcp-server/resources/definitions/inaturalist-taxon.resource.js';
 import { inaturalistGetTaxon } from '@/mcp-server/tools/definitions/inaturalist-get-taxon.tool.js';
 import {
   getINaturalistService,
   INaturalistService,
 } from '@/services/inaturalist/inaturalist-service.js';
+import { projectTaxonDocument } from '@/services/inaturalist/projections.js';
 import type { ConservationStatus } from '@/services/inaturalist/types.js';
 import {
   asService,
@@ -53,6 +55,7 @@ function oversizedConservationStatuses(count: number): ConservationStatus[] {
     iucn: 30,
     iucn_code: 'VU' as const,
     place: `Place Region ${i}`,
+    place_id: i + 1,
     url: `https://example.test/conservation/status/${i}`,
   }));
 }
@@ -590,7 +593,7 @@ describe('inactive taxon disclosure when summary is omitted', () => {
       authority: `Authority Body Number ${i}`,
       iucn: 30,
       url: `https://example.test/conservation/status/${i}`,
-      place: { name: `Place Region ${i}`, display_name: `Place Region ${i}` },
+      place: { id: i + 1, name: `Place Region ${i}`, display_name: `Place Region ${i}` },
     }));
     const http = createFetchMock([
       {
@@ -671,6 +674,11 @@ describe('inactive taxon disclosure when summary is omitted', () => {
         .map((block) => ('text' in block ? block.text : ''))
         .join('\n');
       expect(recallText).toContain(`> ${expectedPrefix}`);
+      const listings = await inaturalistGetTaxon.handler(
+        inaturalistGetTaxon.input.parse({ taxon_id: 5112, sections: ['conservation'] }),
+        sharedCtx,
+      );
+      expect(listings.conservation?.statuses.at(-1)?.place_id).toBe(300);
       expect(http.calls).toHaveLength(2);
 
       // Active oversized taxon keeps the plain outline notice without an inactive prefix.
@@ -687,7 +695,84 @@ describe('inactive taxon disclosure when summary is omitted', () => {
   });
 });
 
+describe('conservation listing IDs on primary and cached reads', () => {
+  it.each([
+    [{ name: 'Ohio' }, 'Ohio', null],
+    [{ id: 29 }, null, 29],
+    [{ id: '29', display_name: 'Michigan' }, 'Michigan', null],
+    [{ id: 29.5, name: 'Michigan' }, 'Michigan', null],
+  ] as const)('keeps the listing for %j', async (place, name, id) => {
+    const http = createFetchMock([
+      {
+        match: 'https://api.inaturalist.org/v1/taxa/48662',
+        respond: () =>
+          Response.json({
+            results: [
+              {
+                ...rawTaxonDocument(),
+                conservation_statuses: [{ place }],
+                conservation_status: { place },
+              },
+            ],
+          }),
+      },
+    ]);
+    vi.mocked(getINaturalistService).mockReturnValue(
+      new INaturalistService({
+        userAgent: 'test',
+        minRequestIntervalMs: 0,
+        maxConcurrentRequests: 4,
+        dailyRequestBudget: 10,
+      }),
+    );
+    http.install();
+    try {
+      const expected = { place: name, place_id: id };
+      const conservation = { statuses: [expected], global_status: expected };
+      const input = { taxon_id: 48662 };
+      const result = await runToolContract(inaturalistGetTaxon, input);
+      expect(result.structuredContent).toMatchObject({ conservation });
+      const label = name === null ? 'place name not published (place_id 29)' : `place ${name}`;
+      expect(JSON.stringify(result.content).split(label)).toHaveLength(3);
+      const ctx = createMockContext({ errors: inaturalistGetTaxon.errors });
+      const resource = () => inaturalistTaxonResource.handler({ taxon_id: '48662' }, ctx);
+      const doc = await resource();
+      expect(inaturalistTaxonResource.output?.parse(doc)).toMatchObject({ conservation });
+      const cached = await inaturalistGetTaxon.handler(inaturalistGetTaxon.input.parse(input), ctx);
+      expect(cached).toMatchObject({ conservation });
+      expect(JSON.stringify(inaturalistGetTaxon.format?.(cached)).split(label)).toHaveLength(3);
+      expect(await resource()).toMatchObject({ conservation });
+      expect(http.calls).toHaveLength(2);
+    } finally {
+      http.restore();
+    }
+  });
+});
+
 describe('format()', () => {
+  it('returns a reusable Wikipedia autolink with the same destination as the rendered link', async () => {
+    const url = 'https://en.wikipedia.org/wiki/Bombus_affinis';
+    fake.getTaxon.mockResolvedValue(
+      projectTaxonDocument({
+        id: 121519,
+        wikipedia_url: 'https://en.wikipedia.org/wiki/Bombus affinis',
+      }),
+    );
+    const result = await runToolContract(inaturalistGetTaxon, {
+      taxon_id: 121519,
+      sections: ['encyclopedia'],
+    });
+    expect(result.structuredContent).toMatchObject({ encyclopedia: { wikipedia_url: url } });
+    const text = result.content.map((block) => ('text' in block ? block.text : '')).join('\n');
+    for (const markdown of [text, `<${url}>`]) {
+      expect(
+        markdownNodes(markdown)
+          .filter((node) => node.type === 'link')
+          .map((node) => node.destination),
+      ).toEqual([url]);
+    }
+  });
+
   it('relays literal encyclopedia text and its URL on both surfaces', async () => {
     const summary = '  <b>literal</b> &amp; *text*\r\n\nend\n';
     const url = 'https://example.test/a_(b)?q=&amp;';
@@ -728,6 +813,7 @@ describe('format()', () => {
               iucn: 30,
               iucn_code: 'VU',
               place: 'Washington, US',
+              place_id: 46,
               url: null,
             },
             {
@@ -736,6 +822,7 @@ describe('format()', () => {
               iucn: 10,
               iucn_code: 'LC',
               place: null,
+              place_id: null,
               url: null,
             },
           ],
@@ -751,7 +838,7 @@ describe('format()', () => {
     expect(result.structuredContent).toMatchObject({
       conservation: {
         statuses: [
-          { iucn: 30, iucn_code: 'VU' },
+          { iucn: 30, iucn_code: 'VU', place_id: 46 },
           { iucn: 10, iucn_code: 'LC' },
         ],
         global_status: null,
@@ -764,6 +851,7 @@ describe('format()', () => {
       'status S3N,S4B · authority NatureServe · iucn 30 (VU) · place Washington, US',
     );
     expect(text).toContain('iucn 10 (LC) · place global');
+    expect(text).toContain('place Washington, US (place_id 46)');
     expect(text).toContain('**Global status:** none published');
   });
 

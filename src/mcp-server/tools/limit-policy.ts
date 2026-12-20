@@ -12,7 +12,10 @@ export const LIMIT_CAPS = {
   taxonBrowse: 500,
   recordSearch: 100,
   findPlaces: 30,
+  placeBatch: 50,
+  submittedPlaceIds: 100,
   searchObservations: 200,
+  searchIdentifications: 200,
   speciesCounts: 500,
   similarSpecies: 50,
   leaderboard: 500,
@@ -34,11 +37,12 @@ type LimitTool =
   | 'inaturalist_resolve_name'
   | 'inaturalist_find_places'
   | 'inaturalist_search_observations'
+  | 'inaturalist_search_identifications'
   | 'inaturalist_get_species_counts'
   | 'inaturalist_get_similar_species'
   | 'inaturalist_get_leaderboard'
   | 'inaturalist_get_observation';
-type LimitField = 'limit' | 'per_page' | 'observation_id' | 'array_limit' | 'radius';
+type LimitField = 'limit' | 'per_page' | 'observation_id' | 'place_id' | 'array_limit' | 'radius';
 const clampCounter = createCounter(
   'mcp.inaturalist.limits.clamped',
   'Read limits reduced to their documented ceiling',

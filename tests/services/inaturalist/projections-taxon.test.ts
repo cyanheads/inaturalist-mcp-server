@@ -106,6 +106,27 @@ describe('projectConservationStatus', () => {
     expect(projectConservationStatus({ place: null }).place).toBeNull();
   });
 
+  it('preserves each place id independently of names and duplicate listings', () => {
+    expect(
+      projectTaxonDocument({
+        id: 1,
+        conservation_statuses: [
+          { place: { id: 29 } },
+          { place: { id: 29, name: 'Michigan' } },
+          { place: { name: 'Canada' } },
+        ],
+        conservation_status: { place: { id: 6712 } },
+      })?.conservation,
+    ).toMatchObject({
+      statuses: [
+        { place: null, place_id: 29 },
+        { place: 'Michigan', place_id: 29 },
+        { place: 'Canada', place_id: null },
+      ],
+      global_status: { place: null, place_id: 6712 },
+    });
+  });
+
   it('relays status, authority, iucn, and url verbatim, beside the decoded iucn_code', () => {
     expect(
       projectConservationStatus({
@@ -120,6 +141,7 @@ describe('projectConservationStatus', () => {
       authority: 'NatureServe',
       iucn: 20,
       iucn_code: 'NT',
+      place_id: null,
       url: 'https://example.test/g4',
       place: null,
     });
@@ -148,6 +170,17 @@ describe('projectConservationStatus', () => {
 });
 
 describe('projectTaxonDocument', () => {
+  it.each([
+    ['wiki/A B%20C<D>?q=x y%20z#section 1%23', 'wiki/A_B%20C%3CD%3E?q=x%20y%20z#section%201%23'],
+    ['wiki/A B#C D', 'wiki/A_B#C%20D'],
+    ['w/index.php?title=A B', 'w/index.php?title=A%20B'],
+    ['wiki/A%2fb', 'wiki/A%2fb'],
+  ])('preserves URL boundaries in %s', (suffix, expected) => {
+    const wikipedia_url = `https://en.wikipedia.org/${suffix}`;
+    expect(projectTaxonDocument({ id: 1, wikipedia_url })?.encyclopedia.wikipedia_url).toBe(
+      `https://en.wikipedia.org/${expected}`,
+    );
+  });
   it('returns null when the raw document carries no numeric id', () => {
     expect(projectTaxonDocument(undefined)).toBeNull();
     expect(projectTaxonDocument(null)).toBeNull();
@@ -183,6 +216,7 @@ describe('projectTaxonDocument', () => {
         iucn: 10,
         iucn_code: 'LC',
         place: 'Canada',
+        place_id: 6712,
         url: 'https://example.test/status',
       },
     ]);
@@ -192,6 +226,7 @@ describe('projectTaxonDocument', () => {
       iucn: 10,
       iucn_code: 'LC',
       place: null,
+      place_id: null,
       url: 'https://example.test/global-status',
     });
     expect(doc?.photos).toHaveLength(1);

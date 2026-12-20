@@ -30,7 +30,15 @@ describe('literal taxon rendering', () => {
       encyclopedia: { wikipedia_summary: summary, wikipedia_url: url },
       conservation: {
         statuses: [
-          { status: '[EN]', authority: 'A &amp; B', iucn: 30, iucn_code: 'VU', place: null, url },
+          {
+            status: '[EN]',
+            authority: 'A &amp; B',
+            iucn: 30,
+            iucn_code: 'VU',
+            place: null,
+            place_id: null,
+            url,
+          },
         ],
         global_status: null,
       },
@@ -196,7 +204,17 @@ describe('renderTaxonDocument — iucn levels', () => {
     iucn,
     iucn_code,
     place: 'Washington, US',
+    place_id: 46,
     url: null,
+  });
+
+  it('keeps unnamed places distinct from global listings', () => {
+    const status = { ...listing(30, 'VU'), place: null, place_id: 29 };
+    const text = renderTaxonDocument({
+      conservation: { statuses: [status], global_status: status },
+    }).join('\n');
+    expect(text.match(/place_id 29/g)).toHaveLength(2);
+    expect(text).not.toContain('place global');
   });
 
   it.each([
@@ -439,6 +457,7 @@ describe('line breaks in taxon text cannot forge markdown structure', () => {
             iucn: 30,
             iucn_code: 'VU',
             place: null,
+            place_id: null,
             url: null,
           },
         ],

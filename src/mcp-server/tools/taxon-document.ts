@@ -71,7 +71,11 @@ export const ConservationStatusSchema = z
     place: z
       .string()
       .nullable()
-      .describe('Place the listing applies to. Null for a listing with global scope.'),
+      .describe('Place name when published. A listing with neither name nor place_id is global.'),
+    place_id: z
+      .int()
+      .nullable()
+      .describe('Exact place ID for csi searches. Null when unavailable or global.'),
     url: z.string().nullable().describe('Source page for the listing, when published.'),
   })
   .describe('One conservation listing, by authority and place.');
@@ -82,7 +86,10 @@ export const EncyclopediaSchema = z
       .string()
       .nullable()
       .describe('Verbatim encyclopedia text, including literal HTML tags.'),
-    wikipedia_url: z.string().nullable().describe('Wikipedia page for the taxon.'),
+    wikipedia_url: z
+      .string()
+      .nullable()
+      .describe('Wikipedia link with underscores for spaces in the article title.'),
   })
   .describe('The encyclopedia text and link upstream carries for the taxon.');
 
@@ -198,13 +205,14 @@ export function successorsText(ids: readonly number[]): string {
 }
 
 function conservationLine(status: z.infer<typeof ConservationStatusSchema>): string {
+  const place = status.place ?? (status.place_id === null ? 'global' : 'name not published');
   return [
     `status ${inlineText(status.status ?? 'not published')}`,
     `authority ${inlineText(status.authority ?? 'not published')}`,
     status.iucn === null
       ? 'iucn not published'
       : `iucn ${status.iucn} (${status.iucn_code ?? 'off the published scale'})`,
-    `place ${inlineText(status.place ?? 'global')}`,
+    `place ${inlineText(place)}${status.place_id === null ? '' : ` (place_id ${status.place_id})`}`,
     `url ${status.url === null ? 'none published' : urlText(status.url)}`,
   ].join(' · ');
 }

@@ -2026,6 +2026,7 @@ describe('search records stay free of the by-id detail fields', () => {
               rawObservation({
                 id: 5890862,
                 description: 'Confirm?',
+                quality_metrics: [{ metric: 'date', agree: true }],
                 ofvs: Array.from({ length: 60 }, (_, i) => ({ name: `Field ${i}`, value: 'x' })),
                 identifications: Array.from({ length: 60 }, (_, i) =>
                   rawIdentification({ id: i + 1, hidden: i % 2 === 0 }),
@@ -2055,6 +2056,7 @@ describe('search records stay free of the by-id detail fields', () => {
         'observation_fields',
         'observation_fields_total',
         'observation_fields_shown',
+        'quality_metrics',
         'identifications',
         'identifications_total',
         'identifications_shown',
@@ -2072,6 +2074,7 @@ describe('search records stay free of the by-id detail fields', () => {
         .join('\n');
       expect(text).not.toContain('Observer’s description');
       expect(text).not.toContain('### Observation fields');
+      expect(text).not.toContain('Data-quality votes');
       expect(text).not.toContain('### Identification thread');
       expect(text).not.toContain('_hidden');
     } finally {
@@ -2232,11 +2235,42 @@ describe('acc_below clean and zero-hit characterization', () => {
 });
 
 describe('issue #86 — acc_below measured vs public coordinate uncertainty', () => {
+  it.each([
+    { obscuration: ['none'], suggest: false },
+    { obscuration: ['none', 'none'], suggest: false },
+    { obscuration: ['none', 'private'], suggest: true },
+    { obscuration: [], suggest: true },
+  ] as const)(
+    'checks public accuracy on open rows with $obscuration',
+    async ({ obscuration, suggest }) => {
+      fake.searchObservations.mockResolvedValueOnce({
+        total: 1,
+        observations: [
+          projectedObservation({
+            obscured: false,
+            coordinate: { lat: 1, lng: 2, accuracy_m: 28329 },
+          }),
+        ],
+      });
+      const result = await runToolContract(inaturalistSearchObservations, {
+        acc_below: 100,
+        obscuration: [...obscuration],
+      });
+      const text = result.content.map((block) => ('text' in block ? block.text : '')).join('\n');
+      for (const surface of [text, (result.structuredContent as { notice: string }).notice]) {
+        expect(surface).toContain('non-null coordinate.accuracy_m < 100 m');
+        expect(surface.includes('obscuration: ["none"]')).toBe(suggest);
+      }
+      expect(fake.searchObservations).toHaveBeenCalledTimes(1);
+    },
+  );
+
   it('documents measured positional_accuracy vs public coordinate.accuracy_m and obscuration: ["none"] in acc_below.describe()', () => {
     const described = inaturalistSearchObservations.input.shape.acc_below.description ?? '';
     expect(described).toContain('positional_accuracy');
     expect(described).toContain('coordinate.accuracy_m');
     expect(described).toContain('obscuration: ["none"]');
+    expect(described).toContain('non-null coordinate.accuracy_m < acc_below');
   });
 
   it('emits an accuracy-mismatch notice on both surfaces for obscured rows without altering coordinates, rows, or request count', async () => {

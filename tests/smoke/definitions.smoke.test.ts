@@ -16,6 +16,7 @@ import { inaturalistGetSimilarSpecies } from '@/mcp-server/tools/definitions/ina
 import { inaturalistGetSpeciesCounts } from '@/mcp-server/tools/definitions/inaturalist-get-species-counts.tool.js';
 import { inaturalistListReference } from '@/mcp-server/tools/definitions/inaturalist-list-reference.tool.js';
 import { inaturalistResolveName } from '@/mcp-server/tools/definitions/inaturalist-resolve-name.tool.js';
+import { inaturalistSearchIdentifications } from '@/mcp-server/tools/definitions/inaturalist-search-identifications.tool.js';
 import { inaturalistSearchObservations } from '@/mcp-server/tools/definitions/inaturalist-search-observations.tool.js';
 import {
   projectedAnnotation,
@@ -55,6 +56,11 @@ describe('definition smoke test', () => {
       limit: 10,
     });
     expect(inaturalistFindPlaces.input.parse({ q: 'Seattle' })).toMatchObject({ per_page: 10 });
+    expect(inaturalistSearchIdentifications.input.parse({})).toEqual({
+      current: true,
+      include_category_counts: false,
+      per_page: 10,
+    });
     expect(inaturalistSearchObservations.input.parse({ place_id: 1 })).toMatchObject({
       quality_grade: ['research'],
       captive: false,
@@ -73,6 +79,7 @@ describe('definition smoke test', () => {
   });
 
   it.each([
+    inaturalistSearchIdentifications,
     inaturalistSearchObservations,
     inaturalistGetSpeciesCounts,
     inaturalistGetHistogram,
@@ -151,6 +158,7 @@ describe('definition smoke test', () => {
     const search = inaturalistSearchObservations.output.shape.observations.element;
     const detail = inaturalistGetObservation.output.shape.observations.element;
     expect(Object.keys(detail.shape).filter((key) => !(key in search.shape))).toEqual([
+      'quality_metrics',
       'identifications',
       'identifications_total',
       'identifications_shown',

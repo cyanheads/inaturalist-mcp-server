@@ -13,13 +13,19 @@ import {
   radiusClampNotice,
 } from '@/mcp-server/tools/limit-policy.js';
 import {
+  annotationFilterNotice,
+  annotationMembershipNotice,
   areaInputShape,
+  captiveCohortNotice,
   dateRangeInputShape,
+  emptyFilterNotice,
   emptyPageNotice,
   exceedsWindow,
   LEADERBOARD_WINDOW,
+  monthInputShape,
   observationFilterInputShape,
   observerProjectInputShape,
+  resolveAnnotation,
   resolveArea,
   resolveDateRange,
   resolveObserver,
@@ -32,7 +38,7 @@ import {
   type QueryParams,
 } from '@/services/inaturalist/inaturalist-service.js';
 
-const { quality_grade } = observationFilterInputShape;
+const { quality_grade, term_id, term_value_id } = observationFilterInputShape;
 
 export const inaturalistGetLeaderboard = tool('inaturalist_get_leaderboard', {
   description:
@@ -57,6 +63,16 @@ export const inaturalistGetLeaderboard = tool('inaturalist_get_leaderboard', {
       ),
     ...dateRangeInputShape,
     quality_grade,
+    term_id,
+    term_value_id,
+    ...monthInputShape,
+    captive: z
+      .boolean()
+      .nullable()
+      .default(false)
+      .describe(
+        'Defaults to false for wild observations only. True selects captive or cultivated observations only, normally graded casual. Pass null for the previous combined ranking, especially when comparing casual observations.',
+      ),
     page: z.number().int().min(1).default(1).describe('Page number. Defaults to 1.'),
     per_page: limitSchema(
       LIMIT_CAPS.leaderboard,
@@ -103,8 +119,12 @@ export const inaturalistGetLeaderboard = tool('inaturalist_get_leaderboard', {
     applied_filters: z
       .object({
         quality_grade: z.array(z.string()).describe('Identification tiers actually searched.'),
+        captive: z
+          .boolean()
+          .nullable()
+          .describe('Wild only when false, captive or cultivated only when true, both when null.'),
       })
-      .describe('The server-applied default that determines what this answer means.'),
+      .describe('Quality grades and captive status used for the ranking.'),
     truncated: z.boolean().describe('True when the page filled per_page and more entries follow.'),
     shown: z.number().describe('How many entries this page carries.'),
     cap: z.number().describe('The per_page that was applied.'),
@@ -116,11 +136,19 @@ export const inaturalistGetLeaderboard = tool('inaturalist_get_leaderboard', {
 
   enrichmentTrailer: {
     applied_filters: {
-      render: (filters) => `**Applied filters:** quality_grade ${filters.quality_grade.join(', ')}`,
+      render: (filters) =>
+        `**Applied filters:** quality_grade ${filters.quality_grade.join(', ')} · captive: ${filters.captive}`,
     },
   },
 
   errors: [
+    {
+      reason: 'unpaired_annotation_value',
+      code: JsonRpcErrorCode.ValidationError,
+      when: 'Nonempty term_value_id was supplied without a nonempty term_id.',
+      recovery:
+        'Pass term_id alongside term_value_id. List valid pairs with inaturalist_list_reference topic controlled_terms.',
+    },
     {
       reason: 'conflicting_observer',
       code: JsonRpcErrorCode.ValidationError,
@@ -192,10 +220,32 @@ export const inaturalistGetLeaderboard = tool('inaturalist_get_leaderboard', {
   ],
 
   async handler(requestedInput, ctx) {
-    requestedInput = {
-      ...requestedInput,
-      quality_grade: [...new Set(requestedInput.quality_grade)],
-    };
+    const annotation = resolveAnnotation(requestedInput);
+    if (!annotation.ok) throw ctx.fail('unpaired_annotation_value', annotation.message);
+    const area = resolveArea(requestedInput);
+    if (!area.ok) {
+      throw ctx.fail('invalid_geography', area.message);
+    }
+
+    const dates = resolveDateRange(requestedInput);
+    if (!dates.ok) {
+      throw ctx.fail('inverted_date_range', dates.message);
+    }
+
+    const observer = resolveObserver(requestedInput);
+    if (!observer.ok) {
+      throw ctx.fail('conflicting_observer', observer.message);
+    }
+
+    // A page straddling rank 500 can return a partial slice. Require whole pages within the window.
+    const pageSize = Math.min(requestedInput.per_page, LIMIT_CAPS.leaderboard);
+    if (exceedsWindow(requestedInput.page, pageSize, LEADERBOARD_WINDOW)) {
+      throw ctx.fail(
+        'leaderboard_window_exceeded',
+        `page ${requestedInput.page} × per_page ${pageSize} reaches past the ${LEADERBOARD_WINDOW} entries these endpoints rank.`,
+      );
+    }
+
     const { applied, notice: limitNotice } = applyLimit(
       requestedInput.per_page,
       LIMIT_CAPS.leaderboard,
@@ -203,32 +253,17 @@ export const inaturalistGetLeaderboard = tool('inaturalist_get_leaderboard', {
       'inaturalist_get_leaderboard',
       'per_page',
     );
-    const input = { ...requestedInput, per_page: applied };
-    const area = resolveArea(input);
-    if (!area.ok) {
-      throw ctx.fail('invalid_geography', area.message);
-    }
+    const input = {
+      ...requestedInput,
+      captive: requestedInput.captive ?? undefined,
+      quality_grade: [...new Set(requestedInput.quality_grade)],
+      per_page: applied,
+    };
     const radiusNotice = radiusClampNotice(area.radiusClamp, ctx, 'inaturalist_get_leaderboard');
-
-    const dates = resolveDateRange(input);
-    if (!dates.ok) {
-      throw ctx.fail('inverted_date_range', dates.message);
-    }
-
-    const observer = resolveObserver(input);
-    if (!observer.ok) {
-      throw ctx.fail('conflicting_observer', observer.message);
-    }
-
-    // A page straddling rank 500 can return a partial slice. Require whole pages within the window.
-    if (exceedsWindow(input.page, input.per_page, LEADERBOARD_WINDOW)) {
-      throw ctx.fail(
-        'leaderboard_window_exceeded',
-        `page ${input.page} × per_page ${input.per_page} reaches past the ${LEADERBOARD_WINDOW} entries these endpoints rank.`,
-      );
-    }
-
     const params: QueryParams & { page: number; per_page: number } = {
+      ...annotation.value,
+      month: input.month,
+      captive: input.captive,
       ...area.value,
       ...dates.value,
       ...observer.value,
@@ -240,12 +275,22 @@ export const inaturalistGetLeaderboard = tool('inaturalist_get_leaderboard', {
 
     ctx.log.info('Ranking a leaderboard', { kind: input.kind, perPage: input.per_page });
 
-    const { total, entries } = await getINaturalistService().getLeaderboard(
-      input.kind,
-      params,
-      ctx,
-    );
-    const leadNotices = [limitNotice, radiusNotice, await taxonStatusNotice(input.taxon_id, ctx)]
+    const service = getINaturalistService();
+    const { total, entries } = await service.getLeaderboard(input.kind, params, ctx);
+    const taxonNotice = await taxonStatusNotice(input.taxon_id, ctx);
+    const terms = input.term_id?.length
+      ? await service.getControlledTermsSupplemental(ctx)
+      : undefined;
+    const membershipNotice = annotationMembershipNotice(input, terms);
+    const leadNotices = [
+      limitNotice,
+      radiusNotice,
+      emptyFilterNotice(input),
+      annotationFilterNotice(input),
+      membershipNotice,
+      captiveCohortNotice(input),
+      taxonNotice,
+    ]
       .filter(Boolean)
       .join(' ');
 
@@ -253,7 +298,7 @@ export const inaturalistGetLeaderboard = tool('inaturalist_get_leaderboard', {
     // these three as required, and `ctx.enrich.truncated` below overwrites them
     // on the one path where the page actually filled.
     ctx.enrich({
-      applied_filters: { quality_grade: input.quality_grade },
+      applied_filters: { quality_grade: input.quality_grade, captive: requestedInput.captive },
       truncated: false,
       shown: entries.length,
       cap: input.per_page,
@@ -277,8 +322,14 @@ export const inaturalistGetLeaderboard = tool('inaturalist_get_leaderboard', {
           input.kind === 'observers'
             ? 'Nobody has recorded observations matching those filters.'
             : 'Nobody has made identifications matching those filters.';
-        const guidance = wideningGuidance(input, Object.keys(area.value).length > 0);
-        ctx.enrich.notice([leadNotices, lead, guidance].filter(Boolean).join(' '));
+        const guidance = wideningGuidance(input, Object.keys(area.value).length > 0, {
+          suppressAnnotationCheck: membershipNotice !== undefined,
+        });
+        const cohort =
+          input.captive === undefined
+            ? undefined
+            : 'Set captive to null to include both wild and captive observations.';
+        ctx.enrich.notice([leadNotices, lead, guidance, cohort].filter(Boolean).join(' '));
       }
       return { kind: input.kind, count_metric: countMetric, total_results: total, entries };
     }

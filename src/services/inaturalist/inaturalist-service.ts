@@ -38,6 +38,8 @@ import {
   projectTaxonDocument,
   projectTaxonLifecycle,
   projectTaxonRecord,
+  projectTaxonSummary,
+  proposalFields,
   threadCap,
 } from './projections.js';
 import type {
@@ -70,9 +72,11 @@ import type {
 const BASE_URL = 'https://api.inaturalist.org/v1';
 const TIMEOUT_MS = 15_000;
 
-/** Includes pacing. Leave five seconds of the SDK's minute for rendering and transport. */
-const STATUS_BUDGET_MS = 4_000;
-const STATUS_CUTOFF_MS = 55_000;
+/** Leave five seconds of the SDK's minute for rendering and transport. */
+const SUPPLEMENTAL_CUTOFF_MS = 55_000;
+const SUPPLEMENTAL_FETCH_MS = 4_000;
+// Don't spend a daily request and a start window on the tail of a deadline.
+const MIN_FETCH_WINDOW_MS = 500;
 const TaxonStatusEnvelope = z.object({
   results: z.tuple([
     z.looseObject({
@@ -98,7 +102,13 @@ const Listing = z.object({
   authority: z.string().nullish(),
   iucn: z.number().nullish(),
   url: z.string().nullish(),
-  place: z.object({ name: z.string().nullish(), display_name: z.string().nullish() }).nullish(),
+  place: z
+    .object({
+      id: z.int().nullish(),
+      name: z.string().nullish(),
+      display_name: z.string().nullish(),
+    })
+    .nullish(),
 });
 const GalleryPhoto = z.object({
   url: z.string().nullish(),
@@ -193,7 +203,10 @@ export type Endpoint =
   | 'observations/observers'
   | 'observations/identifiers'
   | 'observations/popular_field_values'
+  | 'identifications'
+  | 'identifications/categories'
   | 'identifications/similar_species'
+  | 'places'
   | 'places/autocomplete'
   | 'places/nearby';
 
@@ -221,6 +234,59 @@ const OBSERVATION_FILTER_PARAMS = [
 
 /** Observation ownership/project scoping supported by search, counts, histograms and both leaderboards. */
 const OBSERVER_PROJECT_PARAMS = ['user_id', 'user_login', 'project_id'] as const;
+const IDENTIFICATION_PARAMS = [
+  'taxon_id',
+  'observation_taxon_id',
+  'user_id',
+  'user_login',
+  'category',
+  'current',
+  'own_observation',
+  'place_id',
+  'quality_grade',
+  'd1',
+  'd2',
+  'observed_d1',
+  'observed_d2',
+] as const;
+const optionalText = z.string().nullable().default(null);
+const IdentificationTaxon = z
+  .object({
+    id: z.int(),
+    name: optionalText,
+    rank: optionalText,
+    preferred_common_name: optionalText,
+    iconic_taxon_name: optionalText,
+  })
+  .nullable()
+  .default(null);
+const IdentificationPage = z.object({
+  total_results: z.int().nonnegative(),
+  results: z.array(
+    z.object({
+      id: z.int().positive(),
+      user: z.object({ login: optionalText }).nullable().default(null),
+      taxon: IdentificationTaxon,
+      category: optionalText,
+      disagreement: z.boolean().nullable().default(null),
+      current: z.boolean().nullish(),
+      vision: z.boolean().nullish(),
+      hidden: z.boolean().optional(),
+      created_at: optionalText,
+      body: optionalText,
+      observation: z
+        .object({
+          id: z.int().positive(),
+          taxon: IdentificationTaxon,
+          quality_grade: z.string().nullish(),
+        })
+        .nullish(),
+    }),
+  ),
+});
+const CategoryPage = z.object({
+  results: z.array(z.object({ category: z.string(), count: z.int().nonnegative() })),
+});
 
 const TAXON_STATUS_PARAMS = [
   'ident_taxon_id_exclusive',
@@ -237,6 +303,9 @@ const TAXON_STATUS_PARAMS = [
 const LEADERBOARD_PARAMS = [
   ...AREA_PARAMS,
   ...OBSERVER_PROJECT_PARAMS,
+  'term_id',
+  'term_value_id',
+  'month',
   'taxon_id',
   'd1',
   'd2',
@@ -317,9 +386,36 @@ const PARAMETER_ALLOWLIST: Readonly<Record<Endpoint, ReadonlySet<string>>> = {
     'quality_grade',
     'captive',
   ]),
+  places: new Set(),
   'places/autocomplete': new Set(['q', 'per_page']),
+  identifications: new Set([
+    ...IDENTIFICATION_PARAMS,
+    'order_by',
+    'order',
+    'per_page',
+    'page',
+    'id_below',
+  ]),
+  'identifications/categories': new Set(IDENTIFICATION_PARAMS),
   'places/nearby': new Set(['nelat', 'nelng', 'swlat', 'swlng', 'per_page']),
 };
+
+/** Drop boundary geometry before projecting and reject invalid rows before inferring misses. */
+const PlaceEnvelope = z.object({
+  results: z.array(
+    z.object({
+      id: z.int().positive(),
+      name: z.string().nullable().default(null),
+      display_name: z.string().nullable().default(null),
+      place_type: z.int().nullable().default(null),
+      admin_level: z.int().nullable().default(null),
+      location: z.string().nullable().default(null),
+      slug: z.string().nullable().default(null),
+      ancestor_place_ids: z.array(z.int()).nullable().default(null),
+      bounding_box_geojson: z.object({ coordinates: z.unknown() }).nullable().default(null),
+    }),
+  ),
+});
 
 /**
  * TTLs, in seconds, for the surfaces whose content moves on the order of hours
@@ -590,7 +686,7 @@ export class INaturalistService {
             const response = await this.fetchJson(url, spec.endpoint, ctx);
             return response as T;
           } catch (err) {
-            throw mapUpstreamError(err);
+            throw mapUpstreamError(err, spec.endpoint);
           }
         }),
       {
@@ -757,6 +853,19 @@ export class INaturalistService {
 
   // ─── Places ─────────────────────────────────────────────────────────────────
 
+  /** A valid empty results array means none of these IDs resolved. */
+  async getPlaces(ids: readonly number[], ctx: Context): Promise<ProjectedPlace[]> {
+    const payload = await this.request<unknown>({ endpoint: 'places', path: ids.join(',') }, ctx);
+    const parsed = PlaceEnvelope.safeParse(payload);
+    if (!parsed.success)
+      throw serializationError(
+        'iNaturalist returned malformed place records.',
+        { endpoint: 'places' },
+        { cause: parsed.error },
+      );
+    return parsed.data.results.map(projectPlace);
+  }
+
   /** Display-name prefix or analyzed-word matching; upstream caps size at 20 with no offset. */
   async autocompletePlaces(
     q: string,
@@ -789,6 +898,53 @@ export class INaturalistService {
       standard,
       community,
     };
+  }
+
+  /** Identification ID is the stable sort key and exclusive cursor. */
+  async searchIdentifications(
+    filters: QueryParams,
+    pagination: { per_page: number; page: number } | { per_page: number; id_below: string },
+    ctx: Context,
+  ) {
+    const parsed = IdentificationPage.safeParse(
+      await this.request(
+        {
+          endpoint: 'identifications',
+          params: { ...filters, ...pagination, order_by: 'id', order: 'desc' },
+        },
+        ctx,
+      ),
+    );
+    if (!parsed.success)
+      throw serializationError(
+        'iNaturalist returned an invalid identification page. Retry the search.',
+      );
+    return {
+      total_results: parsed.data.total_results,
+      identifications: parsed.data.results.map((raw) => ({
+        id: raw.id,
+        ...proposalFields(raw),
+        current: raw.current ?? null,
+        from_vision: raw.vision ?? null,
+        observation: raw.observation
+          ? {
+              id: raw.observation.id,
+              taxon: projectTaxonSummary(raw.observation.taxon),
+              quality_grade: raw.observation.quality_grade ?? null,
+            }
+          : null,
+      })),
+    };
+  }
+
+  /** Buckets cover the whole filter set. Missing buckets have no inferred count. */
+  async identificationCategories(filters: QueryParams, ctx: Context) {
+    const spec = { endpoint: 'identifications/categories', params: filters } as const;
+    const parsed = CategoryPage.safeParse(
+      await this.fetchSupplemental(spec, this.cacheKey(spec), ctx),
+    );
+    ctx.signal.throwIfAborted();
+    return parsed.success ? parsed.data.results : null;
   }
 
   // ─── Observations ───────────────────────────────────────────────────────────
@@ -1001,14 +1157,10 @@ export class INaturalistService {
     shouldCache: (payload: unknown) => boolean,
   ): Promise<unknown> {
     ctx.signal.throwIfAborted();
-    const deadline = Math.min(
-      Date.now() + STATUS_BUDGET_MS,
-      Date.parse(ctx.timestamp) + STATUS_CUTOFF_MS,
-    );
     const key = this.cacheKey(spec);
     const cached = await this.readCache<unknown>(key, ctx);
     ctx.signal.throwIfAborted();
-    const payload = cached ?? (await this.fetchSupplemental(spec, key, deadline, ctx, shouldCache));
+    const payload = cached ?? (await this.fetchSupplemental(spec, key, ctx, shouldCache));
     ctx.signal.throwIfAborted();
     return payload;
   }
@@ -1022,19 +1174,30 @@ export class INaturalistService {
   private async fetchSupplemental(
     spec: RequestSpec,
     key: string,
-    deadline: number,
     ctx: Context,
     shouldCache?: (payload: unknown) => boolean,
   ): Promise<unknown> {
     ctx.signal.throwIfAborted();
     const now = Date.now();
+    /**
+     * nextStartAt includes reserved primary starts. Primaries waiting for
+     * a slot and earlier FIFO checks still need one interval each. Account
+     * for those starts without reserving them or extending the caller cutoff.
+     */
+    const queuedStarts = this.waiting.length + this.supplementalQueue.length;
+    const deadline = Math.min(
+      Math.max(now, this.nextStartAt) +
+        queuedStarts * this.minRequestIntervalMs +
+        SUPPLEMENTAL_FETCH_MS,
+      Date.parse(ctx.timestamp) + SUPPLEMENTAL_CUTOFF_MS,
+    );
     if (now >= deadline) return;
 
     const coalesceKey = `${ctx.tenantId ?? ''}:${key}`;
     let entry = this.supplementalInFlight.get(coalesceKey);
     const created = entry === undefined;
     if (!entry) {
-      if (this.nextStartAt >= deadline) return;
+      if (Math.max(now, this.nextStartAt) + MIN_FETCH_WINDOW_MS > deadline) return;
       if (
         now >= this.nextStartAt &&
         this.supplementalQueue.length === 0 &&
@@ -1243,7 +1406,7 @@ export class INaturalistService {
           continue;
         }
 
-        if (entry.deferred) {
+        if (entry.deferred && CACHE_TTL_SECONDS[entry.spec.endpoint] !== undefined) {
           let cached: unknown;
           try {
             cached = await this.readCacheForEntry(entry);
@@ -1263,15 +1426,11 @@ export class INaturalistService {
 
         const maxDeadline = this.maxWaiterDeadline(entry);
         const now = Date.now();
-        if (now >= maxDeadline) {
+        if (Math.max(now, this.nextStartAt) + MIN_FETCH_WINDOW_MS > maxDeadline) {
           this.settleSupplementalEntry(entry, undefined);
           continue;
         }
         if (now < this.nextStartAt) {
-          if (this.nextStartAt >= maxDeadline) {
-            this.settleSupplementalEntry(entry, undefined);
-            continue;
-          }
           entry.deferred = true;
           this.armSupplementalTimer(this.nextStartAt);
           break;
@@ -1367,7 +1526,7 @@ export class INaturalistService {
  * already logs the endpoint against this same request, which is where triage
  * reads it.
  */
-function mapUpstreamError(err: unknown): unknown {
+function mapUpstreamError(err: unknown, endpoint: Endpoint): unknown {
   if (!(err instanceof McpError)) return err;
   const status = err.data?.status;
   const body = err.data?.body;
@@ -1399,10 +1558,15 @@ function mapUpstreamError(err: unknown): unknown {
     }
   }
   if (body.includes('Unknown user_id')) {
-    return validationError('iNaturalist does not recognize that observer.', {
-      reason: 'unknown_user',
-      retryable: false,
-    });
+    return validationError(
+      endpoint === 'identifications'
+        ? 'iNaturalist does not recognize that identifier.'
+        : 'iNaturalist does not recognize that observer.',
+      {
+        reason: 'unknown_user',
+        retryable: false,
+      },
+    );
   }
   if (body.includes('Unknown project_id')) {
     return validationError('iNaturalist does not recognize that project_id.', {

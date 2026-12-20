@@ -291,6 +291,16 @@ describe('projectTaxonSummary / projectTaxonRecord', () => {
 });
 
 describe('projectObservation', () => {
+  it('never treats malformed votes as disagreement or an explicit empty list', () => {
+    const incomplete = [{ metric: 'date', agree: null }, { agree: false }];
+    const detail = { detail: true };
+    expect(projectObservation({ quality_metrics: incomplete }, detail).quality_metrics).toBeNull();
+    const vote = { metric: '__proto__', agree: false, user_id: 19 };
+    expect(
+      projectObservation({ quality_metrics: [...incomplete, vote] }, detail).quality_metrics,
+    ).toEqual([{ metric: '__proto__', agree: 0, disagree: 1 }]);
+  });
+
   it('relays creation and update timestamps verbatim on search and detail records', () => {
     const timestamps = {
       created_at: '2026-10-31T18:21:59-07:00',

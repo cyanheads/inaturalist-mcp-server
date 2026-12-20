@@ -92,7 +92,7 @@ export const inaturalistGetObservation = tool('inaturalist_get_observation', {
       )
       .default(['identifications'])
       .describe(
-        `Embedded arrays to expand per record, including public containing place_ids. identifications is the default and is what carries the thread; media and place expansions cost context, so check photo_count and sound_count first. identifications and comments — like the observation_fields every record carries — are sorted by ascending id and share the array_limit budget (default ${THREAD_ENTRY_BUDGET}) across the batch: each record keeps min(array_limit, max(4, floor(array_limit ÷ records returned))) entries per array from array_offset, and reports identifications_total, comments_total, and observation_fields_total beside what it kept.`,
+        `Embedded arrays to expand per record, including public containing place_ids. Pass these IDs as place_id to inaturalist_find_places for names and administrative levels. identifications is the default and is what carries the thread; media and place expansions cost context, so check photo_count and sound_count first. identifications and comments — like the observation_fields every record carries — are sorted by ascending id and share the array_limit budget (default ${THREAD_ENTRY_BUDGET}) across the batch: each record keeps min(array_limit, max(4, floor(array_limit ÷ records returned))) entries per array from array_offset, and reports identifications_total, comments_total, and observation_fields_total beside what it kept.`,
       ),
     array_offset: z
       .number()

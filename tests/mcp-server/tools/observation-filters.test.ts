@@ -45,6 +45,14 @@ describe('blankAsUnset optional enums', () => {
 
 describe('taxon status and month filters', () => {
   const schema = z.object({ ...taxonStatusInputShape, ...monthInputShape });
+  it('points csi callers to listing ids and distinguishes global and ancestor listings', () => {
+    const description = schema.shape.csi.description;
+    expect(description).toContain('inaturalist_get_taxon');
+    expect(description).toContain('conservation.statuses[].place_id');
+    expect(description).toContain(
+      'global statuses plus statuses listed at exactly place_id, excluding ancestor-place listings',
+    );
+  });
   it.each([0, -1, 1.5, '5097', null, Number.MAX_SAFE_INTEGER + 1])(
     'rejects an invalid member among identification taxon ids: %j',
     (id) => {

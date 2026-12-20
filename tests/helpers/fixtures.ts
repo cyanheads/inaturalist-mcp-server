@@ -463,7 +463,7 @@ export function rawTaxonDocument(overrides: Partial<RawTaxonDocument> = {}): Raw
         authority: 'NatureServe',
         iucn: 10,
         url: 'https://example.test/status',
-        place: { name: 'Canada', display_name: 'Canada' },
+        place: { id: 6712, name: 'Canada', display_name: 'Canada' },
       },
     ],
     conservation_status: {
@@ -574,6 +574,7 @@ export function projectedTaxonDocument(
           iucn: 10,
           iucn_code: 'LC',
           place: 'Canada',
+          place_id: 6712,
           url: 'https://example.test/status',
         },
       ],

@@ -127,7 +127,7 @@ export const inaturalistSearchObservations = tool('inaturalist_search_observatio
       .max(UPSTREAM_INT_MAX)
       .optional()
       .describe(
-        'Measured positional accuracy strictly below this positive threshold in metres, up to 2147483647; fractional metres are accepted, and records without measured accuracy are excluded. iNaturalist filters upstream measured positional_accuracy (< acc_below), whereas returned coordinate.accuracy_m reports public coordinate uncertainty (public_positional_accuracy, kilometre-scale when obscured and omitted when private); add obscuration: ["none"] when open coordinates within the threshold are required.',
+        'Measured positional accuracy strictly below this positive threshold in metres, up to 2147483647. Fractional metres are accepted and records without measured accuracy are excluded. iNaturalist filters measured positional_accuracy. Public uncertainty (public_positional_accuracy) can be higher even on open records, kilometre-scale when obscured and omitted when private. Use obscuration: ["none"] to select open records. For a strict public threshold keep only open rows with a coordinate and non-null coordinate.accuracy_m < acc_below.',
       ),
     obscuration: z
       .array(z.enum(['obscured', 'private', 'none']))
@@ -206,7 +206,7 @@ export const inaturalistSearchObservations = tool('inaturalist_search_observatio
       .array(z.enum(['photos', 'annotations', 'sounds', 'place_ids']))
       .optional()
       .describe(
-        'Embedded arrays to expand per record, including public containing place_ids. Check photo_count and sound_count before expanding media — expanding costs context.',
+        'Embedded arrays to expand per record, including public containing place_ids. Pass these IDs as place_id to inaturalist_find_places for names and administrative levels. Check photo_count and sound_count before expanding media — expanding costs context.',
       ),
   }),
 
@@ -512,7 +512,7 @@ export const inaturalistSearchObservations = tool('inaturalist_search_observatio
       return { total_results: total, observations, has_more: false };
     }
 
-    const accuracyNotice = accuracyMismatchNotice(input.acc_below, observations);
+    const accuracyNotice = accuracyMismatchNotice(input.acc_below, input.obscuration, observations);
     if (accuracyNotice) notices.push(accuracyNotice);
 
     // `id_below` continues only an id-descending walk: under any other ordering
@@ -545,6 +545,7 @@ export const inaturalistSearchObservations = tool('inaturalist_search_observatio
 
 function accuracyMismatchNotice(
   accBelow: number | undefined,
+  obscuration: readonly string[] | undefined,
   observations: readonly {
     obscured: boolean;
     coordinate: { accuracy_m: number | null } | null;
@@ -559,7 +560,9 @@ function accuracyMismatchNotice(
       obs.coordinate.accuracy_m >= accBelow,
   );
   if (!hasMismatch) return;
-  return `acc_below (${accBelow} m) filtered upstream measured positional_accuracy, while one or more returned records have obscured or withheld public coordinates or public coordinate.accuracy_m at or above ${accBelow} m. Add obscuration: ["none"] when open coordinates strictly below ${accBelow} m are required.`;
+  const openOnly = obscuration?.length && obscuration.every((value) => value === 'none');
+  const suggestion = openOnly ? '' : ' Use obscuration: ["none"] to select open records.';
+  return `acc_below (${accBelow} m) filtered upstream measured positional_accuracy. Some public coordinates are obscured or missing, or their uncertainty is unknown or at least ${accBelow} m.${suggestion} For a strict public threshold keep only open rows with a coordinate and non-null coordinate.accuracy_m < ${accBelow} m.`;
 }
 
 function formatSearchPage(result: SearchPage) {

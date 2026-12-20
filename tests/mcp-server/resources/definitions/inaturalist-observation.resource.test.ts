@@ -241,6 +241,15 @@ describe('thread cap and detail fields on a real read', () => {
     expect(inaturalistObservationResource.output?.parse(result)).toEqual(result);
   });
 
+  it('keeps counts and drops voter identities', async () => {
+    const result = await read(
+      rawObservation({ id: 7, quality_metrics: [{ metric: 'date', agree: false }] }),
+    );
+    expect(inaturalistObservationResource.output?.parse(result).quality_metrics).toEqual([
+      { metric: 'date', agree: 0, disagree: 1 },
+    ]);
+  });
+
   it('relays outlinks in upstream order, and omits the field when upstream sent no key', async () => {
     const outlinks = [
       { source: 'GBIF', url: 'http://www.gbif.org/occurrence/2006102216' },

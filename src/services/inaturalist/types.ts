@@ -123,6 +123,7 @@ export type RawObservation = {
   geoprivacy?: string | null;
   taxon_geoprivacy?: string | null;
   quality_grade?: string | null;
+  quality_metrics?: { metric?: string | null; agree?: boolean | null }[] | null;
   license_code?: string | null;
   captive?: boolean;
   photos?: RawPhoto[] | null;
@@ -189,7 +190,7 @@ export type RawConservationStatus = {
   authority?: string | null;
   iucn?: number | null;
   url?: string | null;
-  place?: { name?: string | null; display_name?: string | null } | null;
+  place?: { id?: number | null; name?: string | null; display_name?: string | null } | null;
 };
 
 /** One entry of `taxon_photos`: a photo wrapped alongside a duplicate taxon record. */
@@ -331,6 +332,9 @@ export type ProjectedOutlink = {
   url: string | null;
 };
 
+/** Counts on one data-quality criterion, independent of the identification thread. */
+export type QualityMetric = { metric: string; agree: number; disagree: number };
+
 export type ProjectedObservation = {
   id: number;
   uuid: string | null;
@@ -346,6 +350,7 @@ export type ProjectedObservation = {
   geoprivacy: string | null;
   taxon_geoprivacy: string | null;
   quality_grade: QualityGrade;
+  quality_metrics?: QualityMetric[] | null;
   license_code: string | null;
   captive: boolean;
   photo: ProjectedPhoto | null;
@@ -442,6 +447,7 @@ export type ConservationStatus = {
   /** `iucn` decoded on the published scale; null when `iucn` is null or off it. */
   iucn_code: IucnCode | null;
   place: string | null;
+  place_id: number | null;
   url: string | null;
 };
 

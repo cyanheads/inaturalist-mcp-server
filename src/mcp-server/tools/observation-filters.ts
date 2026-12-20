@@ -436,7 +436,7 @@ export const taxonStatusInputShape = {
     .array(z.enum(CONSERVATION_STATUS_CODES))
     .optional()
     .describe(
-      'IUCN-normalised conservation status codes. Matches global statuses plus statuses listed at exactly place_id, excluding ancestor-place listings; decode with inaturalist_list_reference topic conservation_status_codes.',
+      'IUCN-normalised conservation status codes. Matches global statuses plus statuses listed at exactly place_id, excluding ancestor-place listings. Use conservation.statuses[].place_id from inaturalist_get_taxon. Decode with inaturalist_list_reference topic conservation_status_codes.',
     ),
   threatened: z
     .boolean()

@@ -829,6 +829,44 @@ describe('the batch-shared thread cap, on both surfaces', () => {
     }
   });
 
+  it('counts quality votes independently of thread pages and distinguishes unavailable votes', async () => {
+    const result = await call(
+      [
+        rawObservation({
+          id: 1,
+          quality_grade: 'casual',
+          quality_metrics: [
+            { metric: 'location', agree: false },
+            { metric: 'future', agree: true },
+            { metric: 'location', agree: true },
+            { metric: 'location', agree: false },
+            { metric: 'future' },
+          ],
+        }),
+        rawObservation({ id: 2, quality_metrics: [] }),
+        rawObservation({ id: 3, quality_metrics: null }),
+        rawObservation({ id: 4 }),
+      ],
+      { observation_id: [1, 2, 3, 4], array_offset: 100, array_limit: 1 },
+    );
+    expect(structured(result).observations).toMatchObject([
+      {
+        quality_grade: 'casual',
+        quality_metrics: [
+          { metric: 'location', agree: 1, disagree: 2 },
+          { metric: 'future', agree: 1, disagree: 0 },
+        ],
+      },
+      { quality_metrics: [] },
+      { quality_metrics: null },
+      { quality_metrics: null },
+    ]);
+    expect(textOf(result)).toContain('location 1 agree / 2 disagree');
+    expect(textOf(result)).toContain('future 1 agree / 0 disagree');
+    expect(textOf(result)).toContain('**Data-quality votes:** none');
+    expect(textOf(result).match(/Data-quality votes:\*\* unavailable/g)).toHaveLength(2);
+  });
+
   it('reports zero-field counts and an empty heading on a record that has none', async () => {
     const result = await call([withFields(1, 0, 3)], { observation_id: [1] });
 

@@ -1,5 +1,5 @@
 /**
- * @fileoverview Resolves a place name to a place id, or lists the places
+ * @fileoverview Resolves place names or IDs, or lists the places
  * covering a map area, with the bounding box an area search needs.
  * @module mcp-server/tools/definitions/inaturalist-find-places.tool
  */
@@ -8,8 +8,10 @@ import { tool, z } from '@cyanheads/mcp-ts-core';
 import { JsonRpcErrorCode } from '@cyanheads/mcp-ts-core/errors';
 import {
   applyLimit,
+  clampLimits,
   LIMIT_CAPS,
   limitSchema,
+  recordClamp,
   SERVED_CAPS,
 } from '@/mcp-server/tools/limit-policy.js';
 import {
@@ -22,6 +24,12 @@ import { getINaturalistService } from '@/services/inaturalist/inaturalist-servic
 import type { BoundingBox } from '@/services/inaturalist/types.js';
 
 const PER_PAGE_MAX = SERVED_CAPS.findPlaces;
+const submittedMax = clampLimits ? LIMIT_CAPS.submittedPlaceIds : LIMIT_CAPS.placeBatch;
+const PlaceIds = z.array(
+  z
+    .object({ place_id: z.int().positive().describe('Requested place ID.') })
+    .describe('One requested place without a returned record.'),
+);
 
 const PlaceSchema = z
   .object({
@@ -40,7 +48,9 @@ const PlaceSchema = z
     admin_level: z
       .number()
       .nullable()
-      .describe('Raw administrative-level integer. No published code table; often null.'),
+      .describe(
+        'Raw administrative level, often null. Published levels include -10 continent, 0 country, 10 state, 20 county, 30 town and 100 park.',
+      ),
     bbox: z
       .object({
         swlat: z.number().describe('South-west corner latitude.'),
@@ -70,10 +80,18 @@ type PlaceOutput = z.infer<typeof PlaceSchema>;
 
 export const inaturalistFindPlaces = tool('inaturalist_find_places', {
   description:
-    'Resolve a place name to a place id, or list places covering a map area. Pass q to match a display-name prefix or all analyzed query terms within it, or all four of nelat, nelng, swlat and swlng for a map area — exactly one of the two, never both. Each result carries its bounding box, place type, and containment chain. Upstream serves at most 20 places per list and may omit more.',
+    'Choose one way to find places. Pass place_id to look up public containing IDs from observations, q to match a display-name prefix or all analyzed query terms within it, or all four of nelat, nelng, swlat and swlng for a map area. Each result carries its bounding box, place type, and containment chain. Name and area searches serve at most 20 places per list.',
   annotations: { readOnlyHint: true, openWorldHint: true },
 
   input: z.object({
+    place_id: z
+      .array(z.int().positive())
+      .min(1)
+      .max(submittedMax)
+      .optional()
+      .describe(
+        `Submit 1 to ${submittedMax} IDs alone. The first ${LIMIT_CAPS.placeBatch} distinct IDs are attempted in order. per_page does not apply.`,
+      ),
     q: blankAsUnset(z.string().min(1).max(100).optional()).describe(
       'Place text to search. Matches the beginning of the display name or all analyzed query terms within it. Try whole words or the beginning of the official name. Mutually exclusive with the bounding box.',
     ),
@@ -114,7 +132,14 @@ export const inaturalistFindPlaces = tool('inaturalist_find_places', {
   }),
 
   output: z.object({
-    places: z.array(PlaceSchema).optional().describe('Place-name matches. Present on the q arm.'),
+    places: z
+      .array(PlaceSchema)
+      .optional()
+      .describe('Name matches or resolved places in first-requested ID order.'),
+    unresolved: PlaceIds.optional().describe(
+      'Attempted IDs omitted by iNaturalist. Present on ID lookups.',
+    ),
+    deferred: PlaceIds.optional().describe('Unattempted IDs to retry. Present on ID lookups.'),
     standard: z
       .array(PlaceSchema)
       .optional()
@@ -131,18 +156,18 @@ export const inaturalistFindPlaces = tool('inaturalist_find_places', {
     totalCount: z
       .number()
       .describe(
-        'Places upstream reports. On name queries, every match before the applied size; on map queries, only returned standard plus community places, not an exhaustive match count.',
+        'Distinct requested IDs, all name matches, or the returned standard plus community places on map queries.',
       ),
     truncated: z
       .boolean()
       .describe(
-        'True when more places may exist than were returned — on the bounding-box arm, when the standard or community list reached per_page.',
+        'True for deferred IDs, remaining name matches, or a standard or community list that reached per_page.',
       ),
     shown: z.number().describe('How many places this response carries.'),
     cap: z
       .number()
       .describe(
-        'The applied per_page on name queries, or twice the applied per_page on map queries where it bounds each list separately.',
+        'The attempt limit for IDs, applied per_page on name queries, or twice the applied per_page on map queries where it bounds each list separately.',
       ),
     notice: z
       .string()
@@ -154,9 +179,9 @@ export const inaturalistFindPlaces = tool('inaturalist_find_places', {
     {
       reason: 'invalid_geography',
       code: JsonRpcErrorCode.ValidationError,
-      when: 'Neither q nor a complete bounding box was given, both were, or the box has nelat south of swlat.',
+      when: 'Missing, conflicting or incomplete place selectors, or nelat south of swlat.',
       recovery:
-        'Pass q to search place names, or all four of nelat, nelng, swlat and swlng, with nelat at or north of swlat, to list the places covering a map area.',
+        'Pass only place_id, q, or all four of nelat, nelng, swlat and swlng with nelat at or north of swlat.',
     },
     {
       reason: 'blank_query',
@@ -179,6 +204,31 @@ export const inaturalistFindPlaces = tool('inaturalist_find_places', {
   async handler(input, ctx) {
     const { q, nelat, nelng, swlat, swlng } = input;
     const supplied = [nelat, nelng, swlat, swlng].filter((corner) => corner !== undefined).length;
+    if (input.place_id) {
+      if (q !== undefined || supplied > 0)
+        throw ctx.fail('invalid_geography', 'Pass place_id without q or bounding-box corners.');
+      const ids = [...new Set(input.place_id)];
+      const cap = LIMIT_CAPS.placeBatch;
+      const attempted = ids.slice(0, cap);
+      const deferred = ids.slice(cap).map((place_id) => ({ place_id }));
+      if (deferred.length) recordClamp(ids.length, cap, ctx, 'inaturalist_find_places', 'place_id');
+      const results = await getINaturalistService().getPlaces(attempted, ctx);
+      const byId = new Map(results.map((place) => [place.id, place]));
+      const places: PlaceOutput[] = [];
+      const unresolved: z.infer<typeof PlaceIds> = [];
+      for (const place_id of attempted) {
+        const place = byId.get(place_id);
+        if (place) places.push(place);
+        else unresolved.push({ place_id });
+      }
+      ctx.enrich.total(ids.length);
+      ctx.enrich({ truncated: deferred.length > 0, shown: places.length, cap });
+      if (deferred.length)
+        ctx.enrich.notice(
+          `Attempted the first ${cap} distinct IDs. Pass the deferred IDs as place_id in another call.`,
+        );
+      return { places, unresolved, deferred };
+    }
 
     let target: { kind: 'name'; q: string } | { kind: 'bbox'; bbox: BoundingBox };
     if (q !== undefined) {
@@ -290,6 +340,13 @@ export const inaturalistFindPlaces = tool('inaturalist_find_places', {
   format: (result) => {
     const lines: string[] = [];
     if (result.places) lines.push(...renderPlaces(result.places));
+    if (result.unresolved && result.deferred) {
+      if (!result.places?.length) lines.push('No places resolved.');
+      lines.push(
+        `**Unresolved IDs:** ${result.unresolved.map((row) => row.place_id).join(', ') || 'none'}`,
+        `**Deferred IDs:** ${result.deferred.map((row) => row.place_id).join(', ') || 'none'}`,
+      );
+    }
     if (result.standard) {
       lines.push('### Standard places');
       lines.push(...renderPlaces(result.standard));

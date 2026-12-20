@@ -4,6 +4,7 @@
  */
 import { createFetchMock, runToolContract } from '@cyanheads/mcp-ts-core/testing';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { getServerConfig } from '@/config/server-config.js';
 import { inaturalistGetHistogram } from '@/mcp-server/tools/definitions/inaturalist-get-histogram.tool.js';
 import { inaturalistGetLeaderboard } from '@/mcp-server/tools/definitions/inaturalist-get-leaderboard.tool.js';
 import { inaturalistGetSimilarSpecies } from '@/mcp-server/tools/definitions/inaturalist-get-similar-species.tool.js';
@@ -328,6 +329,65 @@ describe('inactiveTaxonNotice helper & overlapping taxon-scoped calls', () => {
       'taxon_id 5112 is inactive. current_synonymous_taxon_ids unavailable.',
     );
   });
+
+  it.each([
+    [4, 200],
+    [4, 500],
+    [4, 800],
+    [5, 500],
+    [12, 500],
+  ] as const)(
+    'resolves %i cold calls at default pacing with a %i ms primary',
+    async (count, primaryMs) => {
+      vi.useFakeTimers();
+      const ids = [5112, 9135, 7428, 13632, 48662, 12727, 47219, 5097, 3, 1, 2, 14].slice(0, count);
+      const delayed = (body: unknown, ms: number) =>
+        new Promise<Response>((resolve) => {
+          setTimeout(() => resolve(Response.json(body)), ms);
+        });
+      const http = createFetchMock([
+        {
+          match: /\/observations\/species_counts\?/,
+          respond: () => delayed({ total_results: 1, results: [rawTaxonCount()] }, primaryMs),
+        },
+        {
+          match: /\/v1\/taxa\/\d+$/,
+          respond: (req) => {
+            const id = Number(new URL(req.url).pathname.split('/').at(-1));
+            return delayed(
+              { results: [rawTaxon(id === 5112 ? inactive : { id, is_active: true })] },
+              300,
+            );
+          },
+        },
+      ]);
+      vi.mocked(getINaturalistService).mockReturnValue(new INaturalistService(getServerConfig()));
+      http.install();
+      try {
+        const pending = Promise.all(
+          ids.map((taxon_id) =>
+            runToolContract(inaturalistGetSpeciesCounts, { taxon_id, place_id: 46, per_page: 1 }),
+          ),
+        );
+        await vi.advanceTimersByTimeAsync(2 * count * 1100);
+        for (const [i, result] of (await pending).entries()) {
+          expect(result.isError).toBeFalsy();
+          for (const surface of [result.structuredContent, result.content]) {
+            const text = JSON.stringify(surface);
+            expect(text).not.toContain('is unknown');
+            if (i === 0) expect(text).toContain('current_synonymous_taxon_ids 1579017');
+            else expect(text).not.toContain('is inactive');
+          }
+        }
+        expect(http.calls).toHaveLength(2 * count);
+        expect(http.calls.slice(count).map(({ request }) => new URL(request.url).pathname)).toEqual(
+          ids.map((id) => `/v1/taxa/${id}`),
+        );
+      } finally {
+        http.restore();
+      }
+    },
+  );
 
   it('resolves parallel and staggered inaturalist_get_species_counts calls without false unknown-status notices', async () => {
     vi.useFakeTimers();

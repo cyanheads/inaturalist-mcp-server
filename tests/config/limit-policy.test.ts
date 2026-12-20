@@ -183,6 +183,11 @@ describe('limit policy', () => {
       expect(names.input.safeParse({ ...args, limit: cap }).success).toBe(true);
       expect(names.input.safeParse({ ...args, limit: cap + 1 }).success).toBe(false);
     }
+    const { inaturalistSearchIdentifications: proposals } = await import(
+      '@/mcp-server/tools/definitions/inaturalist-search-identifications.tool.js'
+    );
+    expect(proposals.input.safeParse({ per_page: 200 }).success).toBe(true);
+    expect(proposals.input.safeParse({ per_page: 201 }).success).toBe(false);
     const { inaturalistGetSpeciesCounts: counts } = await import(
       '@/mcp-server/tools/definitions/inaturalist-get-species-counts.tool.js'
     );
@@ -275,6 +280,18 @@ describe('limit policy', () => {
     const policy = await import('@/mcp-server/tools/limit-policy.js');
     vi.stubEnv('INATURALIST_CLAMP_LIMITS', 'true');
     expect(policy.clampLimits).toBe(false);
+    const { inaturalistFindPlaces } = await import(
+      '@/mcp-server/tools/definitions/inaturalist-find-places.tool.js'
+    );
+    expect(inaturalistFindPlaces.input.safeParse({ place_id: Array(50).fill(1) }).success).toBe(
+      true,
+    );
+    expect(inaturalistFindPlaces.input.safeParse({ place_id: Array(51).fill(1) }).success).toBe(
+      false,
+    );
+    expect(z.toJSONSchema(inaturalistFindPlaces.input).properties?.place_id).toMatchObject({
+      maxItems: 50,
+    });
     expect(policy.limitSchema(30, 10, 'Candidates').safeParse(31).success).toBe(false);
     const { inaturalistGetObservation } = await import(
       '@/mcp-server/tools/definitions/inaturalist-get-observation.tool.js'

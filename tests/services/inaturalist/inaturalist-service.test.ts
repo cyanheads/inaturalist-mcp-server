@@ -362,6 +362,33 @@ describe('supplemental taxon status', () => {
   const record = rawTaxon({ id: 5112, is_active: false, current_synonymous_taxon_ids: [1579017] });
   const status = { is_active: false, current_synonymous_taxon_ids: [1579017] };
 
+  it('keeps malformed listing IDs out of the profile cache on lifecycle lookups', async () => {
+    const http = createFetchMock([
+      {
+        match: profile,
+        once: true,
+        respond: () =>
+          Response.json({ results: [{ ...record, conservation_status: { place: { id: '29' } } }] }),
+      },
+      {
+        match: profile,
+        respond: () =>
+          Response.json({ results: [{ ...record, conservation_status: { place: { id: 29 } } }] }),
+      },
+    ]);
+    http.install();
+    try {
+      const service = newService();
+      const ctx = createMockContext();
+      await service.getTaxonLifecycle(5112, ctx);
+      const fresh = await service.getTaxon(5112, ctx);
+      expect(http.calls).toHaveLength(2);
+      expect(fresh?.conservation.global_status?.place_id).toBe(29);
+    } finally {
+      http.restore();
+    }
+  });
+
   it.each(['profile', 'status'])(
     'shares the raw six-hour cache with %s requested first',
     async (first) => {
@@ -836,6 +863,46 @@ describe('supplemental taxon status', () => {
       http.restore();
     }
   });
+
+  it.each([499, 500])(
+    'checks the remaining fetch allowance at dispatch (%i ms)',
+    async (remainingMs) => {
+      vi.useFakeTimers();
+      const http = createFetchMock([
+        { match: /observations/, respond: () => Response.json({ results: [] }) },
+        { match: profile, respond: () => Response.json({ results: [record] }) },
+        {
+          match: /controlled_terms/,
+          respond: () => Response.json({ results: [rawControlledTerm()] }),
+        },
+      ]);
+      http.install();
+      try {
+        const service = newService({ minRequestIntervalMs: 1100, dailyRequestBudget: 3 });
+        const older = createMockContext();
+        await vi.advanceTimersByTimeAsync(55_000 - 2200 - remainingMs);
+        const fresh = createMockContext();
+        await service.searchObservations({}, new Set(), fresh);
+        const taxon = service.getTaxonLifecycle(5112, older);
+        const terms = service.getControlledTermsSupplemental(fresh);
+        await vi.advanceTimersByTimeAsync(100);
+        // A new primary takes the first window after both checks have queued.
+        const primary = service.searchObservations({}, new Set(), fresh);
+        await vi.advanceTimersByTimeAsync(2100);
+        await primary;
+        expect(http.calls).toHaveLength(3);
+        const fits = remainingMs === 500;
+        expect(new URL(http.calls[2]!.request.url).pathname).toBe(
+          fits ? '/v1/taxa/5112' : '/v1/controlled_terms',
+        );
+        await vi.advanceTimersByTimeAsync(1100);
+        expect(await taxon).toEqual(fits ? status : {});
+        expect((await terms)?.[0]?.id).toBe(fits ? undefined : 1);
+      } finally {
+        http.restore();
+      }
+    },
+  );
 
   it('uses the remaining deadline for the body after the primary and pacing', async () => {
     vi.useFakeTimers();

@@ -26,6 +26,7 @@ import type {
   ProjectedSound,
   ProjectedTaxonDocument,
   ProjectedTaxonPhoto,
+  QualityMetric,
   RawAnnotation,
   RawComment,
   RawConservationStatus,
@@ -263,22 +264,31 @@ export function projectTaxonLifecycle(
  * Upstream's moderation flag, relayed only where upstream sent it: an entry
  * without the key is not known to be visible, so it is never defaulted.
  */
-function hiddenFlag(raw: { hidden?: boolean }): { hidden?: boolean } {
+function hiddenFlag(raw: { hidden?: boolean | undefined }): { hidden?: boolean } {
   return typeof raw.hidden === 'boolean' ? { hidden: raw.hidden } : {};
+}
+
+/** Public proposal fields shared by the observation thread and identification index. */
+export function proposalFields(
+  raw: Omit<RawIdentification, 'current' | 'vision' | 'hidden'> & { hidden?: boolean | undefined },
+) {
+  return {
+    taxon: projectTaxonSummary(raw.taxon),
+    by: raw.user?.login ?? null,
+    category: raw.category ?? null,
+    disagreement: raw.disagreement ?? null,
+    body: raw.body ?? null,
+    created_at: raw.created_at ?? null,
+    ...hiddenFlag(raw),
+  };
 }
 
 function projectIdentification(raw: RawIdentification): ProjectedIdentification {
   return {
     id: raw.id ?? 0,
-    taxon: projectTaxonSummary(raw.taxon),
-    by: raw.user?.login ?? null,
+    ...proposalFields(raw),
     current: raw.current ?? false,
-    category: raw.category ?? null,
-    disagreement: raw.disagreement ?? null,
     from_vision: raw.vision ?? false,
-    body: raw.body ?? null,
-    created_at: raw.created_at ?? null,
-    ...hiddenFlag(raw),
   };
 }
 
@@ -371,6 +381,21 @@ function projectObservationFields(
       typeof field.value === 'string' && field.value.trim() !== '',
   );
   return projectThread(filled, projectObservationField, page);
+}
+
+/** Count only explicit votes. A nonempty payload with no usable votes is unavailable. */
+function qualityMetrics(votes: RawObservation['quality_metrics']) {
+  if (!Array.isArray(votes)) return null;
+  const counts = new Map<string, QualityMetric>();
+  for (const vote of votes) {
+    if (typeof vote?.metric !== 'string' || typeof vote.agree !== 'boolean') continue;
+    const { metric, agree } = vote;
+    const count = counts.get(metric) ?? { metric, agree: 0, disagree: 0 };
+    if (agree) count.agree++;
+    else count.disagree++;
+    counts.set(metric, count);
+  }
+  return votes.length > 0 && counts.size === 0 ? null : [...counts.values()];
 }
 
 /**
@@ -480,6 +505,7 @@ export function projectObservation(
     ...(fields
       ? {
           community_taxon: projectTaxonSummary(raw.community_taxon),
+          quality_metrics: qualityMetrics(raw.quality_metrics),
           identification_disagreements_count: raw.identification_disagreements_count ?? 0,
           description: raw.description ?? null,
           observation_fields: fields.entries,
@@ -572,21 +598,32 @@ export function projectTaxonChild(raw: RawTaxon): TaxonChild | null {
   return { ...lineage, observations_count: raw.observations_count ?? null };
 }
 
-/**
- * Projects one conservation listing. `place` collapses to its display name: the
- * upstream entry embeds a full place record, and the authority plus the place
- * name is what identifies a listing.
- */
+/** Keep the listing's exact place ID even when its display name is absent. */
 export function projectConservationStatus(raw: RawConservationStatus): ConservationStatus {
   const iucn = raw.iucn ?? null;
+  const placeId = raw.place?.id;
   return {
     status: raw.status ?? null,
     authority: raw.authority ?? null,
     iucn,
     iucn_code: iucnCode(iucn),
     place: raw.place?.display_name ?? raw.place?.name ?? null,
+    place_id: typeof placeId === 'number' && Number.isSafeInteger(placeId) ? placeId : null,
     url: raw.url ?? null,
   };
+}
+
+/** Only article titles use underscores. Encode unsafe characters without double-escaping existing escapes. */
+function wikipediaUrl(url: string | null | undefined): string | null {
+  if (url == null) return null;
+  const suffix = url.search(/[?#]/);
+  const path = suffix < 0 ? url : url.slice(0, suffix);
+  const article = path.indexOf('/wiki/');
+  const normalized =
+    article < 0
+      ? url
+      : `${path.slice(0, article)}${path.slice(article).replaceAll(' ', '_')}${url.slice(path.length)}`;
+  return encodeURI(normalized.toWellFormed()).replaceAll(/%25([\da-f]{2})/gi, '%$1');
 }
 
 /**
@@ -630,7 +667,7 @@ export function projectTaxonDocument(
       .filter((photo): photo is ProjectedTaxonPhoto => photo !== null),
     encyclopedia: {
       wikipedia_summary: raw.wikipedia_summary ?? null,
-      wikipedia_url: raw.wikipedia_url ?? null,
+      wikipedia_url: wikipediaUrl(raw.wikipedia_url),
     },
   };
 }

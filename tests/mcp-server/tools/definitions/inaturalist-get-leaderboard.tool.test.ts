@@ -46,32 +46,112 @@ function entries(count: number) {
 }
 
 describe('default request URL characterization', () => {
-  it.each(['observers', 'identifiers'] as const)('preserves the default %s URL', async (kind) => {
-    const http = createFetchMock([
-      { match: () => true, respond: () => Response.json({ total_results: 0, results: [] }) },
-    ]);
-    vi.mocked(getINaturalistService).mockReturnValue(
-      new INaturalistService({
-        userAgent: 'inaturalist-mcp-server/test',
-        minRequestIntervalMs: 0,
-        maxConcurrentRequests: 4,
-        dailyRequestBudget: 1000,
-      }),
-    );
-    http.install();
-    try {
-      const result = await runToolContract(inaturalistGetLeaderboard, { kind });
-      expect(result.isError).toBeFalsy();
-      expect(http.calls.map((call) => call.request.url)).toEqual([
-        `https://api.inaturalist.org/v1/observations/${kind}?page=1&per_page=25&quality_grade=research`,
+  it.each(['observers', 'identifiers'] as const)(
+    'defaults the %s URL to wild observations',
+    async (kind) => {
+      const http = createFetchMock([
+        { match: () => true, respond: () => Response.json({ total_results: 0, results: [] }) },
       ]);
-    } finally {
-      http.restore();
-    }
-  });
+      vi.mocked(getINaturalistService).mockReturnValue(
+        new INaturalistService({
+          userAgent: 'inaturalist-mcp-server/test',
+          minRequestIntervalMs: 0,
+          maxConcurrentRequests: 4,
+          dailyRequestBudget: 1000,
+        }),
+      );
+      http.install();
+      try {
+        const result = await runToolContract(inaturalistGetLeaderboard, { kind });
+        expect(result.isError).toBeFalsy();
+        expect(http.calls.map((call) => call.request.url)).toEqual([
+          `https://api.inaturalist.org/v1/observations/${kind}?captive=false&page=1&per_page=25&quality_grade=research`,
+        ]);
+      } finally {
+        http.restore();
+      }
+    },
+  );
 });
 
 describe('input validation', () => {
+  it('rejects unpaired annotation values before I/O', async () => {
+    const result = await runToolContract(inaturalistGetLeaderboard, {
+      kind: 'observers',
+      term_id: [],
+      term_value_id: [6],
+    });
+    expect(result.structuredContent).toMatchObject({
+      error: {
+        data: {
+          reason: 'unpaired_annotation_value',
+          recovery: { hint: expect.stringContaining('term_id') },
+        },
+      },
+    });
+    expect(fake.getLeaderboard).not.toHaveBeenCalled();
+    expect(fake.getControlledTermsSupplemental).not.toHaveBeenCalled();
+  });
+
+  it('combines grade, annotation and paging notices on both surfaces', async () => {
+    fake.getLeaderboard.mockResolvedValue({ total: 2, entries: entries(1) });
+    const result = await runToolContract(inaturalistGetLeaderboard, {
+      kind: 'identifiers',
+      captive: true,
+      term_id: [1, 999],
+      term_value_id: [18],
+      per_page: 1,
+    });
+    for (const surface of [result.structuredContent, result.content]) {
+      const text = JSON.stringify(surface);
+      expect(text).toContain('whose grade disagrees');
+      expect(text).toContain('belongs to term_id 17');
+      expect(text).toContain('term_id 999 is unlisted');
+      expect(text).toContain('Raise page');
+      expect(text).toContain('research');
+    }
+  });
+
+  it('keeps the past-end hint when optional filters are empty', async () => {
+    fake.getLeaderboard.mockResolvedValue({ total: 1, entries: [] });
+    const result = await runToolContract(inaturalistGetLeaderboard, {
+      kind: 'observers',
+      page: 2,
+      term_id: [],
+      term_value_id: [],
+      month: [],
+      captive: true,
+      quality_grade: ['casual'],
+    });
+    expect(fake.getControlledTermsSupplemental).not.toHaveBeenCalled();
+    for (const surface of [result.structuredContent, result.content]) {
+      const text = JSON.stringify(surface);
+      expect(text).toContain('term_id, term_value_id, month were empty and ignored');
+      expect(text).toContain('past the end');
+      expect(text).not.toContain('whose grade disagrees');
+      expect(text).not.toContain('Set captive');
+    }
+  });
+
+  it('keeps results for unavailable vocabulary but propagates cancellation', async () => {
+    fake.getLeaderboard.mockResolvedValue({ total: 1, entries: entries(1) });
+    fake.getControlledTermsSupplemental.mockResolvedValueOnce(undefined);
+    const input = inaturalistGetLeaderboard.input.parse({ kind: 'observers', term_id: [1] });
+    const result = await runToolContract(inaturalistGetLeaderboard, input);
+    expect(result.structuredContent).toMatchObject({
+      entries: entries(1),
+      notice: expect.stringContaining('not checked'),
+    });
+    expect(JSON.stringify(result.content)).toContain('not checked');
+    const abort = new DOMException('Canceled', 'AbortError');
+    fake.getControlledTermsSupplemental.mockRejectedValueOnce(abort);
+    await expect(
+      inaturalistGetLeaderboard.handler(
+        input,
+        createMockContext({ errors: inaturalistGetLeaderboard.errors }),
+      ),
+    ).rejects.toBe(abort);
+  });
   it.each(['observers', 'identifiers'] as const)(
     'does not truncate an exactly full final %s page',
     async (kind) => {
@@ -223,7 +303,7 @@ describe('zero-hit and truncation enrichment', () => {
       entries: [],
     });
     expect(getEnrichment(ctx).notice).toBe(
-      'Nobody has made identifications matching those filters. Set quality_grade to include "needs_id".',
+      'Nobody has made identifications matching those filters. Set quality_grade to include "needs_id". Set captive to null to include both wild and captive observations.',
     );
   });
 
@@ -238,7 +318,7 @@ describe('zero-hit and truncation enrichment', () => {
     await inaturalistGetLeaderboard.handler(input, ctx);
 
     expect(getEnrichment(ctx).notice).toBe(
-      'Nobody has recorded observations matching those filters.',
+      'Nobody has recorded observations matching those filters. Set captive to null to include both wild and captive observations.',
     );
   });
 
@@ -254,7 +334,7 @@ describe('zero-hit and truncation enrichment', () => {
     await inaturalistGetLeaderboard.handler(input, ctx);
 
     expect(getEnrichment(ctx).notice).toBe(
-      'Nobody has recorded observations matching those filters. Drop taxon_id or confirm it with inaturalist_resolve_name.',
+      'Nobody has recorded observations matching those filters. Drop taxon_id or confirm it with inaturalist_resolve_name. Set captive to null to include both wild and captive observations.',
     );
   });
 
@@ -270,7 +350,7 @@ describe('zero-hit and truncation enrichment', () => {
 
     expect(result.isError).toBeFalsy();
     const expected =
-      'Nobody has recorded observations matching those filters. Widen or drop d1/d2, widen the area, drop taxon_id or confirm it with inaturalist_resolve_name, or set quality_grade to include "needs_id".';
+      'Nobody has recorded observations matching those filters. Widen or drop d1/d2, widen the area, drop taxon_id or confirm it with inaturalist_resolve_name, or set quality_grade to include "needs_id". Set captive to null to include both wild and captive observations.';
     expect(result.structuredContent).toMatchObject({ entries: [], notice: expected });
     const text = (result.content ?? [])
       .map((block) => ('text' in block ? block.text : ''))
@@ -370,13 +450,13 @@ describe('zero-hit and truncation enrichment', () => {
       shown: 0,
       cap: 25,
       notice:
-        'Nobody has made identifications matching those filters. Set quality_grade to include "needs_id".',
+        'Nobody has made identifications matching those filters. Set quality_grade to include "needs_id". Set captive to null to include both wild and captive observations.',
     });
     const text = (result.content ?? [])
       .map((block) => ('text' in block ? block.text : ''))
       .join('');
     expect(text).toContain(
-      'Nobody has made identifications matching those filters. Set quality_grade to include "needs_id".',
+      'Nobody has made identifications matching those filters. Set quality_grade to include "needs_id". Set captive to null to include both wild and captive observations.',
     );
   });
 
@@ -397,7 +477,10 @@ describe('zero-hit and truncation enrichment', () => {
 
     await inaturalistGetLeaderboard.handler(input, ctx);
 
-    expect(getEnrichment(ctx).applied_filters).toEqual({ quality_grade: ['research'] });
+    expect(getEnrichment(ctx).applied_filters).toEqual({
+      quality_grade: ['research'],
+      captive: false,
+    });
   });
 });
 
@@ -545,7 +628,7 @@ describe('notices across every accepted filter', () => {
         quality_grade: ['casual'],
       },
       0,
-      'Nobody has recorded observations matching those filters. Widen or drop d1/d2, widen the area, drop taxon_id or confirm it with inaturalist_resolve_name, drop user_login or confirm the observer with inaturalist_resolve_name, drop project_id or confirm it with inaturalist_resolve_name, or set quality_grade to include "needs_id".',
+      'Nobody has recorded observations matching those filters. Widen or drop d1/d2, widen the area, drop taxon_id or confirm it with inaturalist_resolve_name, drop user_login or confirm the observer with inaturalist_resolve_name, drop project_id or confirm it with inaturalist_resolve_name, or set quality_grade to include "needs_id". Set captive to null to include both wild and captive observations.',
     ],
     [
       {
@@ -558,7 +641,7 @@ describe('notices across every accepted filter', () => {
         per_page: 501,
       },
       0,
-      'per_page 501 was clamped to 500. radius 20041 was clamped to 20040. Nobody has made identifications matching those filters. Widen the area, or drop user_id or confirm the observer with inaturalist_resolve_name.',
+      'per_page 501 was clamped to 500. radius 20041 was clamped to 20040. Nobody has made identifications matching those filters. Widen the area, or drop user_id or confirm the observer with inaturalist_resolve_name. Set captive to null to include both wild and captive observations.',
     ],
     [
       {
@@ -571,12 +654,12 @@ describe('notices across every accepted filter', () => {
         quality_grade: ['research', 'needs_id'],
       },
       0,
-      'Nobody has recorded observations matching those filters. Widen or drop d1/d2, or widen the area.',
+      'Nobody has recorded observations matching those filters. Widen or drop d1/d2, or widen the area. Set captive to null to include both wild and captive observations.',
     ],
     [
       { kind: 'identifiers', quality_grade: ['research', 'casual'] },
       0,
-      'Nobody has made identifications matching those filters. Set quality_grade to include "needs_id".',
+      'Nobody has made identifications matching those filters. Set quality_grade to include "needs_id". Set captive to null to include both wild and captive observations.',
     ],
     [
       { kind: 'observers', taxon_id: 3, page: 3, per_page: 10 },
