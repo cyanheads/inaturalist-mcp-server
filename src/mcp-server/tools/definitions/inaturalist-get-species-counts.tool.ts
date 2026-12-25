@@ -220,10 +220,29 @@ export const inaturalistGetSpeciesCounts = tool('inaturalist_get_species_counts'
   ],
 
   async handler(requestedInput, ctx) {
-    requestedInput = {
-      ...requestedInput,
-      quality_grade: [...new Set(requestedInput.quality_grade)],
-    };
+    const area = resolveArea(requestedInput);
+    if (!area.ok) {
+      throw ctx.fail('invalid_geography', area.message);
+    }
+
+    const dates = resolveDateRange(requestedInput);
+    if (!dates.ok) {
+      throw ctx.fail('inverted_date_range', dates.message);
+    }
+
+    const annotation = resolveAnnotation(requestedInput);
+    if (!annotation.ok) {
+      throw ctx.fail('unpaired_annotation_value', annotation.message);
+    }
+
+    const ranks = resolveRankRange(requestedInput);
+    if (!ranks.ok) throw ctx.fail('inverted_rank_range', ranks.message);
+
+    const observer = resolveObserver(requestedInput);
+    if (!observer.ok) {
+      throw ctx.fail('conflicting_observer', observer.message);
+    }
+
     const { applied, notice: clampNotice } = applyLimit(
       requestedInput.per_page,
       LIMIT_CAPS.speciesCounts,
@@ -231,29 +250,11 @@ export const inaturalistGetSpeciesCounts = tool('inaturalist_get_species_counts'
       'inaturalist_get_species_counts',
       'per_page',
     );
-    const input = { ...requestedInput, per_page: applied };
-    const area = resolveArea(input);
-    if (!area.ok) {
-      throw ctx.fail('invalid_geography', area.message);
-    }
-
-    const dates = resolveDateRange(input);
-    if (!dates.ok) {
-      throw ctx.fail('inverted_date_range', dates.message);
-    }
-
-    const annotation = resolveAnnotation(input);
-    if (!annotation.ok) {
-      throw ctx.fail('unpaired_annotation_value', annotation.message);
-    }
-
-    const ranks = resolveRankRange(input);
-    if (!ranks.ok) throw ctx.fail('inverted_rank_range', ranks.message);
-
-    const observer = resolveObserver(input);
-    if (!observer.ok) {
-      throw ctx.fail('conflicting_observer', observer.message);
-    }
+    const input = {
+      ...requestedInput,
+      quality_grade: [...new Set(requestedInput.quality_grade)],
+      per_page: applied,
+    };
 
     const params: QueryParams & { page: number; per_page: number } = {
       ...area.value,

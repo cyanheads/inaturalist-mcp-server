@@ -65,6 +65,19 @@ const ORDER_BY = [
   'votes',
 ] as const;
 
+type OrderBy = (typeof ORDER_BY)[number];
+
+/**
+ * Upstream breaks no ties when sorting by votes, species_guess, or geo_score,
+ * and random reshuffles per request, so multi-page walks repeat and skip rows.
+ */
+const UNSTABLE_ORDER_BY: ReadonlySet<OrderBy> = new Set([
+  'votes',
+  'species_guess',
+  'geo_score',
+  'random',
+]);
+
 /**
  * One licence code. Upstream reads `CC0` and `CC-BY` exactly as `cc0` and
  * `cc-by`, and callers write licences that way, so a case variant is lowercased
@@ -87,7 +100,7 @@ const SearchPageSchema = z.object({
     .string()
     .optional()
     .describe(
-      'Pass back as cursor to continue past this page. Present only when has_more is true and the page was ordered by id descending; under any other ordering, raise page instead.',
+      'Pass back as cursor to continue past this page. Present only when has_more is true and the page was ordered by id descending. Under stable non-id orderings (observed_on, created_at, updated_at, id asc) within 10,000 results, raise page instead; votes, species_guess, geo_score, and random cannot be paged cleanly across pages.',
     ),
   has_more: z
     .boolean()
@@ -100,7 +113,7 @@ type SearchPage = z.infer<typeof SearchPageSchema>;
 
 export const inaturalistSearchObservations = tool('inaturalist_search_observations', {
   description:
-    'Search georeferenced wildlife sightings by area, date, taxon, quality grade, annotation, conservation status, observer, project, and licence. Use ident_taxon_id to require every listed taxon among current, non-hidden identifications. Both values of expected_nearby exclude unscored observations. Omit it to include them. Returns a projected record per sighting with coordinates, licence, first photo, and identification counts. An area is given in exactly one form — place_id, the lat/lng/radius triple in kilometres, or a four-corner bounding box — and defaults to research-grade, wild-only records, which are echoed back on every call. Identifications and comments are deliberately not expandable here; fetch them for specific records with inaturalist_get_observation. page walks the first 10,000 results under any ordering; past 10,000, order by id descending (order_by "id", order "desc") and pass each page’s next_cursor as cursor.',
+    'Search georeferenced wildlife sightings by area, date, taxon, quality grade, annotation, conservation status, observer, project, and licence. Use ident_taxon_id to require every listed taxon among current, non-hidden identifications. Both values of expected_nearby exclude unscored observations. Omit it to include them. Returns a projected record per sighting with coordinates, licence, first photo, and identification counts. An area is given in exactly one form — place_id, the lat/lng/radius triple in kilometres, or a four-corner bounding box — and defaults to research-grade, wild-only records, which are echoed back on every call. Identifications and comments are deliberately not expandable here; fetch them for specific records with inaturalist_get_observation. page walks the first 10,000 results cleanly under observed_on, created_at, updated_at, and id; paging under votes, species_guess, geo_score, or random can repeat and skip records. For a complete walk (or past 10,000 results), order by id descending (order_by "id", order "desc") and pass each page’s next_cursor as cursor.',
   annotations: { readOnlyHint: true, openWorldHint: true },
 
   input: z.object({
@@ -175,7 +188,7 @@ export const inaturalistSearchObservations = tool('inaturalist_search_observatio
       'Narrow what q matches against. Requires q.',
     ),
     order_by: blankAsUnset(z.enum(ORDER_BY).default('observed_on')).describe(
-      'Sort field. Set "id" with order "desc" to walk past 10,000 results: that is the one ordering next_cursor continues, so it is the only one that issues a next_cursor. A cursor forces it.',
+      'Sort field. observed_on, created_at, updated_at, and id page cleanly within 10,000 results; votes, species_guess, geo_score, and random can repeat and skip records across pages because upstream does not stabilize ties or reshuffles per request. Set "id" with order "desc" for a complete walk or past 10,000 results: that is the one ordering next_cursor continues, so it is the only one that issues a next_cursor. A cursor forces it.',
     ),
     order: blankAsUnset(z.enum(['asc', 'desc']).default('desc')).describe('Sort direction.'),
     page: z
@@ -184,7 +197,7 @@ export const inaturalistSearchObservations = tool('inaturalist_search_observatio
       .min(1)
       .optional()
       .describe(
-        'Page number within the first 10,000 results, under any ordering. Defaults to 1. Mutually exclusive with cursor.',
+        'Page number within the first 10,000 results. Stable under observed_on, created_at, updated_at, and id; paging under votes, species_guess, geo_score, or random can repeat and skip records. Defaults to 1. Mutually exclusive with cursor.',
       ),
     cursor: blankAsUnset(
       z
@@ -386,6 +399,16 @@ export const inaturalistSearchObservations = tool('inaturalist_search_observatio
       );
     }
 
+    const page = input.page ?? 1;
+    const usingCursor = input.cursor !== undefined;
+    const pageSize = Math.min(input.per_page, LIMIT_CAPS.searchObservations);
+    if (!usingCursor && exceedsWindow(page, pageSize, RESULT_WINDOW)) {
+      throw ctx.fail(
+        'result_window_exceeded',
+        `page ${page} × per_page ${pageSize} reaches past the ${RESULT_WINDOW}-result window upstream will serve.`,
+      );
+    }
+
     const limit = applyLimit(
       input.per_page,
       LIMIT_CAPS.searchObservations,
@@ -394,14 +417,6 @@ export const inaturalistSearchObservations = tool('inaturalist_search_observatio
       'per_page',
     );
     const perPage = limit.applied;
-    const page = input.page ?? 1;
-    const usingCursor = input.cursor !== undefined;
-    if (!usingCursor && exceedsWindow(page, perPage, RESULT_WINDOW)) {
-      throw ctx.fail(
-        'result_window_exceeded',
-        `page ${page} × per_page ${perPage} reaches past the ${RESULT_WINDOW}-result window upstream will serve.`,
-      );
-    }
 
     const orderBy = usingCursor ? 'id' : input.order_by;
     const order = usingCursor ? 'desc' : input.order;
@@ -520,14 +535,23 @@ export const inaturalistSearchObservations = tool('inaturalist_search_observatio
     const idDescending = orderBy === 'id' && order === 'desc';
     const last = observations.at(-1);
     const nextCursor = hasMore && idDescending && last ? String(last.id) : undefined;
+    const unstableMultiPage = !usingCursor && UNSTABLE_ORDER_BY.has(orderBy) && total > perPage;
     if (hasMore) {
       let guidance = `More records match. Raise page to ${page + 1} to continue.`;
       if (nextCursor) {
         guidance = `More records match. Pass cursor "${nextCursor}" to continue; beyond 10,000 results the cursor is the only mechanism that works.`;
       } else if (exceedsWindow(page + 1, perPage, RESULT_WINDOW)) {
-        guidance = `The next page would cross the 10,000-result window, and no cursor continues order_by "${orderBy}", order "${order}". To continue past it, re-run with order_by "id" and order "desc" and follow next_cursor, or narrow the filters.`;
+        guidance = unstableMultiPage
+          ? `The next page would cross the 10,000-result window, no cursor continues order_by "${orderBy}", order "${order}", and paging under order_by "${orderBy}" can repeat and skip records. For a complete walk, re-run with order_by "id" and order "desc" and follow next_cursor, or narrow the filters.`
+          : `The next page would cross the 10,000-result window, and no cursor continues order_by "${orderBy}", order "${order}". To continue past it, re-run with order_by "id" and order "desc" and follow next_cursor, or narrow the filters.`;
+      } else if (unstableMultiPage) {
+        guidance = `More records match, but paging under order_by "${orderBy}" can repeat and skip records. For a complete walk, re-run with order_by "id" and order "desc" and follow next_cursor.`;
       }
       notices.push(guidance);
+    } else if (unstableMultiPage) {
+      notices.push(
+        `Paging under order_by "${orderBy}" can repeat and skip records across pages. For a complete walk, re-run with order_by "id" and order "desc" and follow next_cursor.`,
+      );
     }
 
     const result: SearchPage = {

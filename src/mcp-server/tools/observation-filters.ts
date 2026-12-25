@@ -72,7 +72,7 @@ export const HAS_ALPHANUMERIC = /[\p{L}\p{N}]/u;
 /** The upstream result window: `page × per_page` past this answers HTTP 403. */
 export const RESULT_WINDOW = 10_000;
 
-/** Elasticsearch's signed-int ceiling for project_id and observation id_below. */
+/** Elasticsearch's signed 32-bit integer ceiling for int32-bounded upstream inputs (project_id, id_below cursors, acc_below, find_places place_id, and identification ID filters). */
 export const UPSTREAM_INT_MAX = 2_147_483_647;
 
 /**
@@ -364,12 +364,21 @@ export const observationFilterInputShape = {
     ),
 };
 
+function singleUserLoginSchema(message: string) {
+  return z
+    .string()
+    .trim()
+    .min(1, { message })
+    .refine((value) => value !== 'any' && !value.includes(','), { message });
+}
+
 /**
  * Who recorded a sighting, and which project collected it. Each value comes from
  * `inaturalist_resolve_name` — an observer's `login` also rides leaderboard
  * entries and every observation's `observer`. An unknown value answers 422 and
- * surfaces typed; a blank login would answer the whole index, so it reads as
- * unset. {@link resolveObserver} checks the observer pair.
+ * surfaces typed; a blank login reads as unset, while whitespace-only values,
+ * `"any"`, and comma lists fail validation before I/O. {@link resolveObserver}
+ * checks the observer pair.
  */
 export const observerProjectInputShape = {
   user_id: z
@@ -380,7 +389,9 @@ export const observerProjectInputShape = {
     .describe(
       'Restrict to one observer, by numeric user id from inaturalist_resolve_name type user. Mutually exclusive with user_login.',
     ),
-  user_login: blankAsUnset(z.string().min(1).optional()).describe(
+  user_login: blankAsUnset(
+    singleUserLoginSchema('Supply one observer login, or omit user_login.').optional(),
+  ).describe(
     'Restrict to one observer, by login — the login on an inaturalist_resolve_name user candidate, a leaderboard entry, or an observation’s observer. Mutually exclusive with user_id.',
   ),
   project_id: z
@@ -394,20 +405,25 @@ export const observerProjectInputShape = {
     ),
 };
 
-/** A user named by positive integer id or by login, as upstream takes either in one parameter. */
-const userIdOrLogin = z.union([z.number().int().min(1), z.string().min(1)]).optional();
+/** A user named by positive integer id or by single login, as upstream takes either in one parameter. */
+function userIdOrLogin(field: 'ident_user_id' | 'unobserved_by_user_id') {
+  const message = `Supply one user login or numeric ID for ${field}, or omit it.`;
+  return blankAsUnset(
+    z.union([z.number().int().min(1), singleUserLoginSchema(message)]).optional(),
+  );
+}
 
 /**
  * Who identified a record, and whose life list it is missing from — search and
  * species counts only. Each takes an id or a login in one field; an unknown
- * value answers 422 and surfaces typed. A blank would answer unfiltered, so it
- * reads as unset; a whitespace-only value reaches upstream and fails typed.
+ * value answers 422 and surfaces typed. A blank reads as unset; whitespace-only
+ * values, `"any"`, and comma lists fail validation before I/O.
  */
 export const userActivityInputShape = {
-  ident_user_id: blankAsUnset(userIdOrLogin).describe(
+  ident_user_id: userIdOrLogin('ident_user_id').describe(
     'Restrict to records carrying an identification by this user, by numeric user id or login from inaturalist_resolve_name type user. The user’s own observations count.',
   ),
-  unobserved_by_user_id: blankAsUnset(userIdOrLogin).describe(
+  unobserved_by_user_id: userIdOrLogin('unobserved_by_user_id').describe(
     'Restrict to records of taxa this user has never observed, by numeric user id or login from inaturalist_resolve_name type user.',
   ),
 };

@@ -18,6 +18,7 @@ import {
   blankAsUnset,
   checkBoundingBox,
   HAS_ALPHANUMERIC,
+  UPSTREAM_INT_MAX,
 } from '@/mcp-server/tools/observation-filters.js';
 import { inlineText } from '@/mcp-server/tools/observation-record.js';
 import { getINaturalistService } from '@/services/inaturalist/inaturalist-service.js';
@@ -85,7 +86,7 @@ export const inaturalistFindPlaces = tool('inaturalist_find_places', {
 
   input: z.object({
     place_id: z
-      .array(z.int().positive())
+      .array(z.int().positive().max(UPSTREAM_INT_MAX))
       .min(1)
       .max(submittedMax)
       .optional()

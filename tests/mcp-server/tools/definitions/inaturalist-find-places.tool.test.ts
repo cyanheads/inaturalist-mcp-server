@@ -6,6 +6,7 @@
  * @module tests/mcp-server/tools/definitions/inaturalist-find-places.tool.test
  */
 
+import { z } from '@cyanheads/mcp-ts-core';
 import { JsonRpcErrorCode } from '@cyanheads/mcp-ts-core/errors';
 import {
   createFetchMock,
@@ -697,6 +698,111 @@ describe('issue #89 — blank_query rejection and non-alphanumeric zero-hit noti
       expect(clampedNotice).toContain('no letters or numbers');
 
       expect(http.calls).toHaveLength(2);
+    } finally {
+      http.restore();
+    }
+  });
+});
+
+describe('issue #101 — place_id int32 cap', () => {
+  it('advertises maximum 2147483647 on place_id items in JSON Schema', () => {
+    const schema = z.toJSONSchema(inaturalistFindPlaces.input) as {
+      properties?: { place_id?: { items?: Record<string, unknown> } };
+    };
+    expect(schema.properties?.place_id?.items).toMatchObject({
+      type: 'integer',
+      exclusiveMinimum: 0,
+      maximum: 2_147_483_647,
+    });
+  });
+
+  it.each([[[3000000000]], [[31, 3000000000]], [[2147483648]], [[0]], [[-1]], [[1.5]]])(
+    'rejects out-of-range or non-positive place_id %j before any upstream call',
+    async (place_id) => {
+      const { http, service } = failingUpstream();
+      vi.mocked(getINaturalistService).mockReturnValue(service);
+      http.install();
+      try {
+        expect(inaturalistFindPlaces.input.safeParse({ place_id }).success).toBe(false);
+        const result = await runToolContract(inaturalistFindPlaces, { place_id });
+        expect(result.isError).toBe(true);
+        expect(http.calls).toHaveLength(0);
+      } finally {
+        http.restore();
+      }
+    },
+  );
+
+  it('forwards [31, 2147483647] to /v1/places/31,2147483647 and splits resolved and unresolved on both surfaces', async () => {
+    const ohioPayload = {
+      total_results: 1,
+      page: 1,
+      per_page: 1,
+      results: [
+        rawPlace({
+          id: 31,
+          slug: 'ohio',
+          name: 'Ohio',
+          display_name: 'Ohio, US',
+          place_type: 8,
+          admin_level: 10,
+          ancestor_place_ids: [97394, 1, 31],
+          bounding_box_geojson: {
+            type: 'Polygon',
+            coordinates: [
+              [
+                [-84.820305, 38.403423],
+                [-84.820305, 42.327132],
+                [-80.518705, 42.327132],
+                [-80.518705, 38.403423],
+                [-84.820305, 38.403423],
+              ],
+            ],
+          },
+          location: '40.4154869104,-82.7093770074',
+        }),
+      ],
+    };
+    const http = createFetchMock([
+      {
+        match: (req) => {
+          const url = new URL(req.url);
+          return (
+            url.origin === 'https://api.inaturalist.org' &&
+            url.pathname === '/v1/places/31,2147483647'
+          );
+        },
+        respond: () => Response.json(ohioPayload),
+      },
+    ]);
+    vi.mocked(getINaturalistService).mockReturnValue(
+      new INaturalistService({
+        userAgent: 'inaturalist-mcp-server/test (+https://example.test)',
+        minRequestIntervalMs: 0,
+        maxConcurrentRequests: 4,
+        dailyRequestBudget: 1000,
+      }),
+    );
+    http.install();
+    try {
+      const result = await runToolContract(inaturalistFindPlaces, {
+        place_id: [31, 2_147_483_647],
+      });
+      expect(result.isError).toBeFalsy();
+      expect(http.calls).toHaveLength(1);
+      expect(result.structuredContent).toMatchObject({
+        totalCount: 2,
+        shown: 1,
+        truncated: false,
+        cap: 50,
+        places: [{ id: 31, name: 'Ohio', display_name: 'Ohio, US', admin_level: 10 }],
+        unresolved: [{ place_id: 2_147_483_647 }],
+        deferred: [],
+      });
+      const text = result.content.map((b) => ('text' in b ? b.text : '')).join('\n');
+      expect(text).toContain('## Ohio, US');
+      expect(text).toContain('**Unresolved IDs:** 2147483647');
+      expect(text).toContain('**Deferred IDs:** none');
     } finally {
       http.restore();
     }

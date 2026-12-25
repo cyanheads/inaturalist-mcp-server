@@ -11,6 +11,7 @@ import {
   createFetchMock,
   createMockContext,
   getEnrichment,
+  type MockContextLogger,
   runToolContract,
 } from '@cyanheads/mcp-ts-core/testing';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
@@ -26,6 +27,18 @@ import {
 } from '../../../helpers/fake-inaturalist-service.js';
 import { similarSpecies } from '../../../helpers/fixtures.js';
 
+const { clampCounterAdd } = vi.hoisted(() => ({ clampCounterAdd: vi.fn() }));
+vi.mock('@cyanheads/mcp-ts-core/utils', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('@cyanheads/mcp-ts-core/utils')>();
+  return {
+    ...actual,
+    createCounter: (...args: Parameters<typeof actual.createCounter>) =>
+      args[0] === 'mcp.inaturalist.limits.clamped'
+        ? { add: clampCounterAdd }
+        : actual.createCounter(...args),
+  };
+});
+
 vi.mock('@/services/inaturalist/inaturalist-service.js', async (importOriginal) => {
   const actual =
     await importOriginal<typeof import('@/services/inaturalist/inaturalist-service.js')>();
@@ -36,6 +49,7 @@ const fake = createFakeService();
 
 beforeEach(() => {
   resetFakeService(fake);
+  clampCounterAdd.mockClear();
   vi.mocked(getINaturalistService).mockReturnValue(asService(fake));
 });
 
@@ -240,7 +254,9 @@ describe('zero-hit and limit-truncation enrichment', () => {
     const result = await inaturalistGetSimilarSpecies.handler(input, ctx);
 
     expect(result).toEqual({ taxon_id: 48662, similar_species: [] });
-    expect(getEnrichment(ctx).notice).toBe('No related taxa were returned for these filters.');
+    expect(getEnrichment(ctx).notice).toBe(
+      'No related taxa were returned for quality_grade research. Add "needs_id" to quality_grade.',
+    );
   });
 
   it('names the area filter as a cause only when an area was given', async () => {
@@ -251,7 +267,7 @@ describe('zero-hit and limit-truncation enrichment', () => {
     await inaturalistGetSimilarSpecies.handler(input, ctx);
 
     expect(getEnrichment(ctx).notice).toBe(
-      'No related taxa were returned for these filters. Re-run without the area filter to broaden the result.',
+      'No related taxa were returned for quality_grade research. Drop the area filter, or add "needs_id" to quality_grade.',
     );
   });
 
@@ -267,7 +283,7 @@ describe('zero-hit and limit-truncation enrichment', () => {
     await inaturalistGetSimilarSpecies.handler(input, ctx);
 
     expect(getEnrichment(ctx).notice).toBe(
-      'No related taxa were returned for these filters. Re-run without the area filter and the d1/d2 range to broaden the result.',
+      'No related taxa were returned for quality_grade research. Drop the area filter, drop the d1/d2 range, or add "needs_id" to quality_grade.',
     );
   });
 
@@ -313,16 +329,19 @@ describe('zero-hit and limit-truncation enrichment', () => {
     expect(result.isError).toBeFalsy();
     expect(result.structuredContent).toMatchObject({
       similar_species: [],
+      applied_filters: { quality_grade: ['research'], captive: false },
       totalCount: 0,
       truncated: false,
       shown: 0,
       cap: 20,
-      notice: 'No related taxa were returned for these filters.',
+      notice:
+        'No related taxa were returned for quality_grade research. Add "needs_id" to quality_grade.',
     });
     const text = (result.content ?? [])
       .map((block) => ('text' in block ? block.text : ''))
       .join('');
-    expect(text).toContain('No related taxa were returned for these filters');
+    expect(text).toContain('No related taxa were returned for quality_grade research.');
+    expect(text).toContain('**Applied filters:** quality_grade research · captive: false');
   });
 });
 
@@ -337,7 +356,7 @@ describe('captive cohort disclosure', () => {
       place_id: 1282,
       captive: true,
     });
-    const expected = `${COHORT} No related taxa were returned for these filters. Re-run without the area filter to broaden the result.`;
+    const expected = `${COHORT} No related taxa were returned for quality_grade research. Drop the area filter.`;
     expect((result.structuredContent as { notice?: string }).notice).toBe(expected);
     expect(JSON.stringify(result.content)).toContain(JSON.stringify(expected).slice(1, -1));
   });
@@ -427,4 +446,173 @@ describe('format()', () => {
 
     expect(text.split(/\r\n|[\r\n]/).filter((line) => line.startsWith(FORGERY))).toEqual([]);
   });
+});
+
+describe('issue #111 — applied_filters, zero-hit guidance, and description', () => {
+  const textOf = (result: Awaited<ReturnType<typeof runToolContract>>) =>
+    (result.content ?? []).map((block) => ('text' in block ? block.text : '')).join('\n');
+
+  it('states the research-grade, wild-only defaults in the tool description', () => {
+    expect(inaturalistGetSimilarSpecies.description).toContain(
+      'Defaults to research-grade, wild-only records and echoes those defaults back.',
+    );
+  });
+
+  it('echoes deduplicated applied_filters on normal hits, truncated hits, and zero-hit responses on both surfaces', async () => {
+    fake.getSimilarSpecies.mockResolvedValueOnce({
+      total: 2,
+      similar: [
+        similarSpecies({
+          taxon_id: 27184,
+          name: 'Plethodon glutinosus',
+          common_name: 'Northern Slimy Salamander',
+          misidentification_count: 6,
+        }),
+        similarSpecies({
+          taxon_id: 27192,
+          name: 'Plethodon teyahalee',
+          common_name: 'Southern Appalachian Salamander',
+          misidentification_count: 1,
+        }),
+      ],
+    });
+    const normal = await runToolContract(inaturalistGetSimilarSpecies, {
+      taxon_id: 27188,
+      place_id: 72645,
+      quality_grade: ['research', 'needs_id', 'research', 'casual'],
+    });
+    expect(normal.isError).toBeFalsy();
+    expect(normal.structuredContent).toMatchObject({
+      applied_filters: { quality_grade: ['research', 'needs_id', 'casual'], captive: false },
+      truncated: false,
+      shown: 2,
+    });
+    expect(textOf(normal)).toContain(
+      '**Applied filters:** quality_grade research, needs_id, casual · captive: false',
+    );
+
+    fake.getSimilarSpecies.mockResolvedValueOnce({ total: 24, similar: candidates(24) });
+    const truncated = await runToolContract(inaturalistGetSimilarSpecies, {
+      taxon_id: 1579017,
+      limit: 10,
+    });
+    expect(truncated.isError).toBeFalsy();
+    expect(truncated.structuredContent).toMatchObject({
+      applied_filters: { quality_grade: ['research'], captive: false },
+      truncated: true,
+      shown: 10,
+    });
+    expect(textOf(truncated)).toContain(
+      '**Applied filters:** quality_grade research · captive: false',
+    );
+
+    fake.getSimilarSpecies.mockResolvedValueOnce({ total: 0, similar: [] });
+    const zeroHit = await runToolContract(inaturalistGetSimilarSpecies, {
+      taxon_id: 27188,
+      place_id: 72645,
+    });
+    expect(zeroHit.isError).toBeFalsy();
+    expect(zeroHit.structuredContent).toMatchObject({
+      applied_filters: { quality_grade: ['research'], captive: false },
+      truncated: false,
+      shown: 0,
+      notice:
+        'No related taxa were returned for quality_grade research. Drop the area filter, or add "needs_id" to quality_grade.',
+    });
+    expect(textOf(zeroHit)).toContain(
+      '**Applied filters:** quality_grade research · captive: false',
+    );
+    expect(textOf(zeroHit)).toContain('add "needs_id" to quality_grade');
+  });
+
+  it('suppresses the needs_id suggestion when needs_id is already searched or captive is true', async () => {
+    fake.getSimilarSpecies.mockResolvedValue({ total: 0, similar: [] });
+
+    const withNeedsId = await runToolContract(inaturalistGetSimilarSpecies, {
+      taxon_id: 27188,
+      quality_grade: ['research', 'needs_id'],
+    });
+    expect((withNeedsId.structuredContent as { notice?: string }).notice).toBe(
+      'No related taxa were returned for quality_grade research, needs_id.',
+    );
+    expect(textOf(withNeedsId)).not.toContain('add "needs_id"');
+
+    const withNeedsIdAndArea = await runToolContract(inaturalistGetSimilarSpecies, {
+      taxon_id: 27188,
+      place_id: 72645,
+      quality_grade: ['research', 'needs_id'],
+    });
+    expect((withNeedsIdAndArea.structuredContent as { notice?: string }).notice).toBe(
+      'No related taxa were returned for quality_grade research, needs_id. Drop the area filter.',
+    );
+
+    const captiveCasual = await runToolContract(inaturalistGetSimilarSpecies, {
+      taxon_id: 27188,
+      captive: true,
+      quality_grade: ['casual'],
+    });
+    expect((captiveCasual.structuredContent as { notice?: string }).notice).toBe(
+      'No related taxa were returned for quality_grade casual.',
+    );
+    expect(textOf(captiveCasual)).toContain(
+      '**Applied filters:** quality_grade casual · captive: true',
+    );
+    expect(textOf(captiveCasual)).not.toContain('needs_id');
+
+    const wildCasual = await runToolContract(inaturalistGetSimilarSpecies, {
+      taxon_id: 27188,
+      captive: false,
+      quality_grade: ['casual'],
+    });
+    expect((wildCasual.structuredContent as { notice?: string }).notice).toBe(
+      'No related taxa were returned for quality_grade casual. Add "needs_id" to quality_grade.',
+    );
+  });
+});
+
+describe('F1 — pre-I/O validations run before applyLimit and radiusClampNotice', () => {
+  it.each([
+    [
+      'invalid_geography (partial triple)',
+      { taxon_id: 48662, lat: 47.6, lng: -122.3, limit: 50 },
+      'invalid_geography',
+    ],
+    [
+      'invalid_geography (two area forms)',
+      { taxon_id: 48662, place_id: 46, lat: 47.6, lng: -122.3, radius: 20_041, limit: 50 },
+      'invalid_geography',
+    ],
+    [
+      'invalid_geography (inverted bbox)',
+      { taxon_id: 48662, nelat: 37, nelng: -120, swlat: 38, swlng: -121, limit: 50 },
+      'invalid_geography',
+    ],
+    [
+      'inverted_date_range with oversized limit and radius',
+      {
+        taxon_id: 48662,
+        lat: 47.6,
+        lng: -122.3,
+        radius: 20_041,
+        d1: '2026-01-01',
+        d2: '2025-01-01',
+        limit: 50,
+      },
+      'inverted_date_range',
+    ],
+  ] as const)(
+    'emits zero clamp logs and zero counter increments on %s',
+    async (_label, args, reason) => {
+      const ctx = createMockContext({ errors: inaturalistGetSimilarSpecies.errors });
+      const log = ctx.log as MockContextLogger;
+      const parsed = inaturalistGetSimilarSpecies.input.parse(args);
+
+      await expect(inaturalistGetSimilarSpecies.handler(parsed, ctx)).rejects.toMatchObject({
+        data: { reason },
+      });
+      expect(fake.getSimilarSpecies).not.toHaveBeenCalled();
+      expect(log.calls.some((c) => c.msg.includes('Read limit clamped'))).toBe(false);
+      expect(clampCounterAdd).not.toHaveBeenCalled();
+    },
+  );
 });

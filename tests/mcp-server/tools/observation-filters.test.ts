@@ -6,6 +6,10 @@
 
 import { z } from '@cyanheads/mcp-ts-core';
 import { describe, expect, it } from 'vitest';
+import { inaturalistGetHistogram } from '@/mcp-server/tools/definitions/inaturalist-get-histogram.tool.js';
+import { inaturalistGetLeaderboard } from '@/mcp-server/tools/definitions/inaturalist-get-leaderboard.tool.js';
+import { inaturalistGetSpeciesCounts } from '@/mcp-server/tools/definitions/inaturalist-get-species-counts.tool.js';
+import { inaturalistSearchObservations } from '@/mcp-server/tools/definitions/inaturalist-search-observations.tool.js';
 import {
   annotationFilterNotice,
   annotationMembershipNotice,
@@ -409,21 +413,54 @@ describe('resolveAnnotation', () => {
 describe('observerProjectInputShape', () => {
   const schema = z.object(observerProjectInputShape);
 
-  it('keeps each filter as given', () => {
+  it('keeps each filter as given and trims padded logins', () => {
     expect(schema.parse({ user_id: 1, project_id: 227779 })).toEqual({
       user_id: 1,
       project_id: 227779,
     });
     expect(schema.parse({ user_login: 'kueda' })).toEqual({ user_login: 'kueda' });
+    expect(schema.parse({ user_login: ' kueda ' })).toEqual({ user_login: 'kueda' });
+    expect(schema.parse({ user_login: 'KUEDA' })).toEqual({ user_login: 'KUEDA' });
+    expect(schema.parse({ user_login: 'ANY' })).toEqual({ user_login: 'ANY' });
+    expect(schema.parse({ user_login: 'anybody' })).toEqual({ user_login: 'anybody' });
+    expect(schema.parse({ user_login: '12345' })).toEqual({ user_login: '12345' });
   });
 
   it('treats a blank user_login as unset — sent blank, upstream returns the whole index', () => {
     expect(schema.parse({ user_login: '' })).toEqual({});
   });
 
-  it('refuses a non-positive or fractional id', () => {
+  it.each([
+    'any',
+    ' any ',
+    '\tany\n',
+    'kueda,loarie',
+    'kueda, loarie',
+    'kueda,zzznotauser9931',
+    ',',
+    '   ',
+    '\t',
+    '\u00a0',
+  ])('rejects %j on user_login pre-I/O naming user_login', (value) => {
+    const result = schema.safeParse({ user_login: value });
+    expect(result.success).toBe(false);
+    expect(result.error?.issues[0]?.message).toContain('user_login');
+  });
+
+  it('refuses a numeric user_login and a non-positive or fractional id', () => {
+    expect(schema.safeParse({ user_login: 12345 }).success).toBe(false);
     expect(schema.safeParse({ user_id: 0 }).success).toBe(false);
     expect(schema.safeParse({ project_id: 1.5 }).success).toBe(false);
+  });
+
+  it('keeps the advertised user_login JSON Schema byte-identical (no pattern)', () => {
+    expect(z.toJSONSchema(observerProjectInputShape.user_login)).toEqual({
+      $schema: 'https://json-schema.org/draft/2020-12/schema',
+      description:
+        'Restrict to one observer, by login — the login on an inaturalist_resolve_name user candidate, a leaderboard entry, or an observation’s observer. Mutually exclusive with user_id.',
+      type: 'string',
+      minLength: 1,
+    });
   });
 
   it('advertises and enforces the upstream int32 project ceiling', () => {
@@ -437,17 +474,76 @@ describe('observerProjectInputShape', () => {
 describe('userActivityInputShape', () => {
   const schema = z.object(userActivityInputShape);
 
-  it('takes a positive integer user id or a login in one field', () => {
+  it('takes a positive integer user id or a login in one field and trims padded logins', () => {
     expect(schema.parse({ ident_user_id: 205278, unobserved_by_user_id: 'natureguy' })).toEqual({
       ident_user_id: 205278,
       unobserved_by_user_id: 'natureguy',
     });
     expect(schema.parse({ ident_user_id: 'ajwright' })).toEqual({ ident_user_id: 'ajwright' });
+    expect(schema.parse({ ident_user_id: ' kueda ', unobserved_by_user_id: ' 12345 ' })).toEqual({
+      ident_user_id: 'kueda',
+      unobserved_by_user_id: '12345',
+    });
+    expect(schema.parse({ ident_user_id: 'KUEDA', unobserved_by_user_id: 'ANY' })).toEqual({
+      ident_user_id: 'KUEDA',
+      unobserved_by_user_id: 'ANY',
+    });
+    expect(schema.parse({ ident_user_id: 'anybody', unobserved_by_user_id: '12345' })).toEqual({
+      ident_user_id: 'anybody',
+      unobserved_by_user_id: '12345',
+    });
+    expect(schema.parse({ ident_user_id: 12345, unobserved_by_user_id: 12345 })).toEqual({
+      ident_user_id: 12345,
+      unobserved_by_user_id: 12345,
+    });
   });
 
-  it('treats a blank value as unset, and keeps a whitespace-only one for upstream to refuse', () => {
+  it('treats a blank value as unset and rejects whitespace-only values pre-I/O', () => {
     expect(schema.parse({ ident_user_id: '', unobserved_by_user_id: '' })).toEqual({});
-    expect(schema.parse({ unobserved_by_user_id: ' ' })).toEqual({ unobserved_by_user_id: ' ' });
+    for (const field of ['ident_user_id', 'unobserved_by_user_id'] as const) {
+      for (const blank of [' ', '   ', '\t', '\u00a0']) {
+        const result = schema.safeParse({ [field]: blank });
+        expect(result.success).toBe(false);
+        expect(result.error?.issues[0]?.message).toContain(field);
+      }
+    }
+  });
+
+  it.each([
+    'any',
+    ' any ',
+    '\tany\n',
+    'kueda,loarie',
+    'kueda, loarie',
+    'kueda,zzznotauser9931',
+    ',',
+  ])('rejects %j on ident_user_id and unobserved_by_user_id pre-I/O naming the field', (value) => {
+    for (const field of ['ident_user_id', 'unobserved_by_user_id'] as const) {
+      const result = schema.safeParse({ [field]: value });
+      expect(result.success).toBe(false);
+      expect(result.error?.issues[0]?.message).toContain(field);
+    }
+  });
+
+  it('keeps the advertised ident_user_id and unobserved_by_user_id JSON Schemas byte-identical (no pattern)', () => {
+    expect(z.toJSONSchema(userActivityInputShape.ident_user_id)).toEqual({
+      $schema: 'https://json-schema.org/draft/2020-12/schema',
+      description:
+        'Restrict to records carrying an identification by this user, by numeric user id or login from inaturalist_resolve_name type user. The user’s own observations count.',
+      anyOf: [
+        { type: 'integer', minimum: 1, maximum: 9_007_199_254_740_991 },
+        { type: 'string', minLength: 1 },
+      ],
+    });
+    expect(z.toJSONSchema(userActivityInputShape.unobserved_by_user_id)).toEqual({
+      $schema: 'https://json-schema.org/draft/2020-12/schema',
+      description:
+        'Restrict to records of taxa this user has never observed, by numeric user id or login from inaturalist_resolve_name type user.',
+      anyOf: [
+        { type: 'integer', minimum: 1, maximum: 9_007_199_254_740_991 },
+        { type: 'string', minLength: 1 },
+      ],
+    });
   });
 
   it.each([0, -1, 1.5, true])('refuses %j', (value) => {
@@ -457,6 +553,50 @@ describe('userActivityInputShape', () => {
 
   it('says the user’s own observations count toward ident_user_id', () => {
     expect(userActivityInputShape.ident_user_id.description).toContain('own observations');
+  });
+
+  it('enforces single-user rules consistently across all four tools consuming these shapes', () => {
+    const toolCases = [
+      {
+        tool: inaturalistSearchObservations,
+        base: {},
+        fields: ['user_login', 'ident_user_id', 'unobserved_by_user_id'] as const,
+      },
+      {
+        tool: inaturalistGetSpeciesCounts,
+        base: {},
+        fields: ['user_login', 'ident_user_id', 'unobserved_by_user_id'] as const,
+      },
+      {
+        tool: inaturalistGetHistogram,
+        base: {},
+        fields: ['user_login'] as const,
+      },
+      {
+        tool: inaturalistGetLeaderboard,
+        base: { kind: 'observers' as const },
+        fields: ['user_login'] as const,
+      },
+    ];
+    for (const { tool, base, fields } of toolCases) {
+      for (const field of fields) {
+        for (const bad of ['any', ' any ', 'kueda,loarie', 'kueda, loarie', '   ']) {
+          const parsed = tool.input.safeParse({ ...base, [field]: bad });
+          expect(parsed.success).toBe(false);
+          expect(parsed.error?.issues[0]?.message).toContain(field);
+        }
+        const parseField = (value: unknown) =>
+          (tool.input.parse({ ...base, [field]: value }) as Record<string, unknown>)[field];
+        expect(parseField('')).toBeUndefined();
+        expect(parseField(' kueda ')).toBe('kueda');
+        expect(parseField('KUEDA')).toBe('KUEDA');
+        expect(parseField('ANY')).toBe('ANY');
+        expect(parseField('12345')).toBe('12345');
+        if (field !== 'user_login') {
+          expect(parseField(12345)).toBe(12345);
+        }
+      }
+    }
   });
 });
 

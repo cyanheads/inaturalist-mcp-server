@@ -11,6 +11,7 @@ import {
   createFetchMock,
   createMockContext,
   getEnrichment,
+  type MockContextLogger,
   runToolContract,
 } from '@cyanheads/mcp-ts-core/testing';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
@@ -27,6 +28,18 @@ import {
 } from '../../../helpers/fake-inaturalist-service.js';
 import { speciesCount } from '../../../helpers/fixtures.js';
 
+const { clampCounterAdd } = vi.hoisted(() => ({ clampCounterAdd: vi.fn() }));
+vi.mock('@cyanheads/mcp-ts-core/utils', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('@cyanheads/mcp-ts-core/utils')>();
+  return {
+    ...actual,
+    createCounter: (...args: Parameters<typeof actual.createCounter>) =>
+      args[0] === 'mcp.inaturalist.limits.clamped'
+        ? { add: clampCounterAdd }
+        : actual.createCounter(...args),
+  };
+});
+
 vi.mock('@/services/inaturalist/inaturalist-service.js', async (importOriginal) => {
   const actual =
     await importOriginal<typeof import('@/services/inaturalist/inaturalist-service.js')>();
@@ -37,6 +50,7 @@ const fake = createFakeService();
 
 beforeEach(() => {
   resetFakeService(fake);
+  clampCounterAdd.mockClear();
   vi.mocked(getINaturalistService).mockReturnValue(asService(fake));
 });
 
@@ -1035,5 +1049,103 @@ describe('issue #82 — annotation membership, unlisted, and unchecked notices o
     });
     expect(failed.isError).toBe(true);
     expect(fake.getControlledTermsSupplemental).not.toHaveBeenCalled();
+  });
+});
+
+describe('F2 — pre-I/O validations run before applyLimit and radiusClampNotice', () => {
+  it.each([
+    ['invalid_geography', { lat: 47.6, lng: -122.3, per_page: 501 }, 'invalid_geography'],
+    [
+      'inverted_date_range',
+      {
+        lat: 47.6,
+        lng: -122.3,
+        radius: 20_041,
+        d1: '2026-01-01',
+        d2: '2025-01-01',
+        per_page: 501,
+      },
+      'inverted_date_range',
+    ],
+    [
+      'unpaired_annotation_value',
+      { lat: 47.6, lng: -122.3, radius: 20_041, term_value_id: [6], per_page: 501 },
+      'unpaired_annotation_value',
+    ],
+    [
+      'inverted_rank_range',
+      {
+        lat: 47.6,
+        lng: -122.3,
+        radius: 20_041,
+        hrank: 'species' as const,
+        lrank: 'family' as const,
+        per_page: 501,
+      },
+      'inverted_rank_range',
+    ],
+    [
+      'conflicting_observer',
+      {
+        lat: 47.6,
+        lng: -122.3,
+        radius: 20_041,
+        user_id: 1,
+        user_login: 'kueda',
+        per_page: 501,
+      },
+      'conflicting_observer',
+    ],
+  ] as const)(
+    'emits zero clamp logs and zero counter increments on %s',
+    async (_label, args, reason) => {
+      const ctx = createMockContext({ errors: inaturalistGetSpeciesCounts.errors });
+      const log = ctx.log as MockContextLogger;
+      const parsed = inaturalistGetSpeciesCounts.input.parse(args);
+
+      await expect(inaturalistGetSpeciesCounts.handler(parsed, ctx)).rejects.toMatchObject({
+        data: { reason },
+      });
+      expect(fake.getSpeciesCounts).not.toHaveBeenCalled();
+      expect(log.calls.some((c) => c.msg.includes('Read limit clamped'))).toBe(false);
+      expect(clampCounterAdd).not.toHaveBeenCalled();
+    },
+  );
+});
+
+describe('issue #104 — single-user filter validation on species counts', () => {
+  it('rejects "any", comma lists, and whitespace-only values pre-I/O and forwards trimmed logins', async () => {
+    const { http, service } = failingUpstream();
+    vi.mocked(getINaturalistService).mockReturnValue(service);
+    http.install();
+    try {
+      for (const field of ['user_login', 'ident_user_id', 'unobserved_by_user_id'] as const) {
+        for (const bad of ['any', ' any ', 'kueda,loarie', 'kueda, loarie', '   ']) {
+          const result = await runToolContract(inaturalistGetSpeciesCounts, { [field]: bad });
+          expect(result.isError).toBe(true);
+          expect(JSON.stringify(result.content)).toContain(field);
+        }
+      }
+      expect(http.calls).toHaveLength(0);
+    } finally {
+      http.restore();
+      vi.mocked(getINaturalistService).mockReturnValue(asService(fake));
+    }
+
+    fake.getSpeciesCounts.mockResolvedValue({ total: 1, species: species(1) });
+    const trimmed = await runToolContract(inaturalistGetSpeciesCounts, {
+      user_login: ' kueda ',
+      ident_user_id: ' loarie ',
+      unobserved_by_user_id: ' natureguy ',
+    });
+    expect(trimmed.isError).toBeFalsy();
+    expect(fake.getSpeciesCounts).toHaveBeenCalledWith(
+      expect.objectContaining({
+        user_login: 'kueda',
+        ident_user_id: 'loarie',
+        unobserved_by_user_id: 'natureguy',
+      }),
+      expect.anything(),
+    );
   });
 });

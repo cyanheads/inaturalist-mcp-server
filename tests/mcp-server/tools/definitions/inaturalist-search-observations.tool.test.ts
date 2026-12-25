@@ -979,7 +979,7 @@ describe('has_more / next_cursor', () => {
     expect(getEnrichment(ctx).notice).toBe('More records match. Raise page to 4 to continue.');
   });
 
-  it('points a non-id ordering at order_by id / order desc when the next page would pass the 10,000 window', async () => {
+  it('points a stable non-id ordering at order_by id / order desc when the next page would pass the 10,000 window', async () => {
     const records = observations(25).map((record) => ({
       ...record,
       observer: 'ab',
@@ -990,7 +990,7 @@ describe('has_more / next_cursor', () => {
     const result = await runToolContract(inaturalistSearchObservations, {
       page: 400,
       per_page: 25,
-      order_by: 'votes',
+      order_by: 'observed_on',
     });
 
     expect(result.isError).toBeFalsy();
@@ -1003,7 +1003,7 @@ describe('has_more / next_cursor', () => {
     });
     expect(structured).not.toHaveProperty('next_cursor');
     const expected =
-      'The next page would cross the 10,000-result window, and no cursor continues order_by "votes", order "desc". To continue past it, re-run with order_by "id" and order "desc" and follow next_cursor, or narrow the filters.';
+      'The next page would cross the 10,000-result window, and no cursor continues order_by "observed_on", order "desc". To continue past it, re-run with order_by "id" and order "desc" and follow next_cursor, or narrow the filters.';
     expect(structured.notice).toBe(expected);
     const text = (result.content ?? [])
       .map((block) => ('text' in block ? block.text : ''))
@@ -3375,5 +3375,467 @@ describe('issue #82 — annotation membership, unlisted, unchecked, and include:
     } finally {
       http.restore();
     }
+  });
+});
+
+describe('issue #103 — unstable paging orderings and pre-I/O window check order', () => {
+  const UNSTABLE_ORDERINGS = ['votes', 'species_guess', 'geo_score', 'random'] as const;
+  const STABLE_NON_ID_ORDERINGS = ['observed_on', 'created_at', 'updated_at'] as const;
+  const contentText = (result: Awaited<ReturnType<typeof runToolContract>>) =>
+    (result.content ?? []).map((block) => ('text' in block ? block.text : '')).join('\n');
+
+  it('preserves existing mid-walk, window-edge, and final-page notices across all four stable orderings', async () => {
+    for (const orderBy of STABLE_NON_ID_ORDERINGS) {
+      fake.searchObservations.mockResolvedValueOnce({ total: 100, observations: observations(20) });
+      const mid = await runToolContract(inaturalistSearchObservations, {
+        page: 1,
+        per_page: 20,
+        order_by: orderBy,
+      });
+      expect(mid.isError).toBeFalsy();
+      expect((mid.structuredContent as { notice?: string }).notice).toBe(
+        'More records match. Raise page to 2 to continue.',
+      );
+
+      fake.searchObservations.mockResolvedValueOnce({
+        total: 50_000,
+        observations: observations(25),
+      });
+      const edge = await runToolContract(inaturalistSearchObservations, {
+        page: 400,
+        per_page: 25,
+        order_by: orderBy,
+        order: 'asc',
+      });
+      expect(edge.isError).toBeFalsy();
+      expect((edge.structuredContent as { notice?: string }).notice).toBe(
+        `The next page would cross the 10,000-result window, and no cursor continues order_by "${orderBy}", order "asc". To continue past it, re-run with order_by "id" and order "desc" and follow next_cursor, or narrow the filters.`,
+      );
+
+      fake.searchObservations.mockResolvedValueOnce({ total: 35, observations: observations(15) });
+      const finalPage = await runToolContract(inaturalistSearchObservations, {
+        page: 2,
+        per_page: 20,
+        order_by: orderBy,
+      });
+      expect(finalPage.isError).toBeFalsy();
+      expect(finalPage.structuredContent).toMatchObject({ has_more: false, truncated: false });
+      expect(finalPage.structuredContent).not.toHaveProperty('notice');
+    }
+
+    // id desc mid-walk & final page
+    fake.searchObservations.mockResolvedValueOnce({ total: 100, observations: observations(20) });
+    const idDescMid = await runToolContract(inaturalistSearchObservations, {
+      page: 1,
+      per_page: 20,
+      order_by: 'id',
+      order: 'desc',
+    });
+    expect(idDescMid.structuredContent).toMatchObject({
+      has_more: true,
+      next_cursor: '20',
+      notice:
+        'More records match. Pass cursor "20" to continue; beyond 10,000 results the cursor is the only mechanism that works.',
+    });
+
+    fake.searchObservations.mockResolvedValueOnce({ total: 35, observations: observations(15) });
+    const idDescFinal = await runToolContract(inaturalistSearchObservations, {
+      page: 2,
+      per_page: 20,
+      order_by: 'id',
+      order: 'desc',
+    });
+    expect(idDescFinal.structuredContent).toMatchObject({ has_more: false, truncated: false });
+    expect(idDescFinal.structuredContent).not.toHaveProperty('notice');
+
+    // id asc mid-walk & final page
+    fake.searchObservations.mockResolvedValueOnce({ total: 100, observations: observations(20) });
+    const idAscMid = await runToolContract(inaturalistSearchObservations, {
+      page: 2,
+      per_page: 20,
+      order_by: 'id',
+      order: 'asc',
+    });
+    expect((idAscMid.structuredContent as { notice?: string }).notice).toBe(
+      'More records match. Raise page to 3 to continue.',
+    );
+
+    fake.searchObservations.mockResolvedValueOnce({ total: 35, observations: observations(15) });
+    const idAscFinal = await runToolContract(inaturalistSearchObservations, {
+      page: 2,
+      per_page: 20,
+      order_by: 'id',
+      order: 'asc',
+    });
+    expect(idAscFinal.structuredContent).not.toHaveProperty('notice');
+  });
+
+  it.each(UNSTABLE_ORDERINGS)(
+    'replaces Raise page with unstable-paging guidance on mid-walk, window-edge, and final pages for order_by "%s"',
+    async (orderBy) => {
+      for (const order of ['asc', 'desc'] as const) {
+        // Mid-walk page (has_more: true, within 10,000 window)
+        fake.searchObservations.mockResolvedValueOnce({
+          total: 5986,
+          observations: observations(10),
+        });
+        const mid = await runToolContract(inaturalistSearchObservations, {
+          page: 1,
+          per_page: 10,
+          order_by: orderBy,
+          order,
+        });
+        expect(mid.isError).toBeFalsy();
+        const midStructured = mid.structuredContent as Record<string, unknown>;
+        expect(midStructured).toMatchObject({ has_more: true, truncated: true });
+        expect(midStructured).not.toHaveProperty('next_cursor');
+        const midNotice = midStructured.notice as string;
+        expect(midNotice).toContain(`order_by "${orderBy}"`);
+        expect(midNotice).toContain('repeat and skip');
+        expect(midNotice).toContain('order_by "id"');
+        expect(midNotice).toContain('order "desc"');
+        expect(midNotice).toContain('next_cursor');
+        expect(midNotice).not.toContain('Raise page');
+        expect(contentText(mid)).toContain(midNotice);
+
+        // Window-edge page (has_more: true, next page crosses 10,000)
+        fake.searchObservations.mockResolvedValueOnce({
+          total: 50_000,
+          observations: observations(25),
+        });
+        const edge = await runToolContract(inaturalistSearchObservations, {
+          page: 400,
+          per_page: 25,
+          order_by: orderBy,
+          order,
+        });
+        expect(edge.isError).toBeFalsy();
+        const edgeStructured = edge.structuredContent as Record<string, unknown>;
+        expect(edgeStructured).toMatchObject({ has_more: true, truncated: true });
+        expect(edgeStructured).not.toHaveProperty('next_cursor');
+        const edgeNotice = edgeStructured.notice as string;
+        expect(edgeNotice).toContain('10,000-result window');
+        expect(edgeNotice).toContain(`order_by "${orderBy}", order "${order}"`);
+        expect(edgeNotice).toContain('repeat and skip');
+        expect(edgeNotice).toContain('order_by "id"');
+        expect(edgeNotice).toContain('order "desc"');
+        expect(edgeNotice).toContain('next_cursor');
+        expect(edgeNotice).not.toContain('Raise page');
+        expect(contentText(edge)).toContain(edgeNotice);
+
+        // Final short page (has_more: false, total > perPage)
+        fake.searchObservations.mockResolvedValueOnce({
+          total: 5986,
+          observations: observations(186),
+        });
+        const finalShort = await runToolContract(inaturalistSearchObservations, {
+          page: 30,
+          per_page: 200,
+          order_by: orderBy,
+          order,
+        });
+        expect(finalShort.isError).toBeFalsy();
+        const finalShortStructured = finalShort.structuredContent as Record<string, unknown>;
+        expect(finalShortStructured).toMatchObject({ has_more: false, truncated: false });
+        expect(finalShortStructured).not.toHaveProperty('next_cursor');
+        const finalShortNotice = finalShortStructured.notice as string;
+        expect(finalShortNotice).toContain(`order_by "${orderBy}"`);
+        expect(finalShortNotice).toContain('repeat and skip');
+        expect(finalShortNotice).toContain('order_by "id"');
+        expect(finalShortNotice).toContain('order "desc"');
+        expect(finalShortNotice).toContain('next_cursor');
+        expect(finalShortNotice).not.toContain('More records match');
+        expect(finalShortNotice).not.toContain('Raise page');
+        expect(contentText(finalShort)).toContain(finalShortNotice);
+
+        // Exactly full final page (has_more: false, page * perPage === total > perPage)
+        fake.searchObservations.mockResolvedValueOnce({
+          total: 20,
+          observations: observations(10, 10),
+        });
+        const finalFull = await runToolContract(inaturalistSearchObservations, {
+          page: 2,
+          per_page: 10,
+          order_by: orderBy,
+          order,
+        });
+        expect(finalFull.isError).toBeFalsy();
+        expect(finalFull.structuredContent).toMatchObject({ has_more: false, truncated: false });
+        const finalFullNotice = (finalFull.structuredContent as { notice?: string }).notice ?? '';
+        expect(finalFullNotice).toContain(`order_by "${orderBy}"`);
+        expect(finalFullNotice).toContain('repeat and skip');
+        expect(finalFullNotice).not.toContain('More records match');
+        expect(contentText(finalFull)).toContain(finalFullNotice);
+      }
+    },
+  );
+
+  it('keeps single-page, empty past-end, zero-hit, and cursor-walk notices unchanged on unstable orderings, and compares total against applied per_page', async () => {
+    for (const orderBy of UNSTABLE_ORDERINGS) {
+      // Single page: total < per_page
+      fake.searchObservations.mockResolvedValueOnce({ total: 7, observations: observations(7) });
+      const underCap = await runToolContract(inaturalistSearchObservations, {
+        per_page: 10,
+        order_by: orderBy,
+      });
+      expect(underCap.isError).toBeFalsy();
+      expect(underCap.structuredContent).toMatchObject({ has_more: false, truncated: false });
+      expect(underCap.structuredContent).not.toHaveProperty('notice');
+
+      // Single page: total === per_page
+      fake.searchObservations.mockResolvedValueOnce({ total: 10, observations: observations(10) });
+      const exactCap = await runToolContract(inaturalistSearchObservations, {
+        per_page: 10,
+        order_by: orderBy,
+      });
+      expect(exactCap.isError).toBeFalsy();
+      expect(exactCap.structuredContent).toMatchObject({ has_more: false, truncated: false });
+      expect(exactCap.structuredContent).not.toHaveProperty('notice');
+
+      // Empty past-end page
+      fake.searchObservations.mockResolvedValueOnce({ total: 5986, observations: [] });
+      const pastEnd = await runToolContract(inaturalistSearchObservations, {
+        page: 50,
+        per_page: 200,
+        order_by: orderBy,
+      });
+      expect(pastEnd.isError).toBeFalsy();
+      const pastEndNotice = (pastEnd.structuredContent as { notice?: string }).notice ?? '';
+      expect(pastEndNotice).toContain('Page 50 is past the end');
+      expect(pastEndNotice).not.toContain('repeat and skip');
+
+      // Zero-hit page
+      fake.searchObservations.mockResolvedValueOnce({ total: 0, observations: [] });
+      const zeroHit = await runToolContract(inaturalistSearchObservations, {
+        order_by: orderBy,
+      });
+      expect(zeroHit.isError).toBeFalsy();
+      const zeroHitNotice = (zeroHit.structuredContent as { notice?: string }).notice ?? '';
+      expect(zeroHitNotice).toContain(RESEARCH_HINT);
+      expect(zeroHitNotice).not.toContain('repeat and skip');
+
+      // Cursor overrides requested unstable ordering to id desc
+      fake.searchObservations.mockResolvedValueOnce({ total: 100, observations: observations(10) });
+      const cursorMid = await runToolContract(inaturalistSearchObservations, {
+        cursor: '401666942',
+        per_page: 10,
+        order_by: orderBy,
+      });
+      expect(cursorMid.isError).toBeFalsy();
+      expect(cursorMid.structuredContent).toMatchObject({
+        has_more: true,
+        next_cursor: '10',
+        applied_filters: { order_by: 'id', order: 'desc', ordering_forced_by_cursor: true },
+      });
+      expect((cursorMid.structuredContent as { notice?: string }).notice).toContain(
+        'Pass cursor "10" to continue',
+      );
+      expect((cursorMid.structuredContent as { notice?: string }).notice).not.toContain(
+        'repeat and skip',
+      );
+
+      fake.searchObservations.mockResolvedValueOnce({ total: 15, observations: observations(5) });
+      const cursorFinal = await runToolContract(inaturalistSearchObservations, {
+        cursor: '401666942',
+        per_page: 10,
+        order_by: orderBy,
+      });
+      expect(cursorFinal.isError).toBeFalsy();
+      expect(cursorFinal.structuredContent).not.toHaveProperty('notice');
+    }
+
+    // Raw per_page (250) >= total (220), but applied per_page (200) < total (220) -> must warn!
+    fake.searchObservations.mockResolvedValueOnce({ total: 220, observations: observations(20) });
+    const clampedFinal = await runToolContract(inaturalistSearchObservations, {
+      page: 2,
+      per_page: 250,
+      order_by: 'votes',
+    });
+    expect(clampedFinal.isError).toBeFalsy();
+    const clampedNotice = (clampedFinal.structuredContent as { notice?: string }).notice ?? '';
+    expect(clampedNotice).toContain('per_page 250 was clamped to 200.');
+    expect(clampedNotice).toContain('order_by "votes"');
+    expect(clampedNotice).toContain('repeat and skip');
+    expect(contentText(clampedFinal)).toContain(clampedNotice);
+  });
+
+  it('composes unstable-paging notice cleanly after clamp, radius, ignored-array, captive, inactive-taxon, annotation-membership, and acc_below notices', async () => {
+    const rows = Array.from({ length: 200 }, (_, i) =>
+      projectedObservation({
+        id: 1000 - i,
+        captive: true,
+        obscured: i === 0,
+        coordinate: { lat: 35.78, lng: -83.58, accuracy_m: i === 0 ? 28_649 : 12 },
+      }),
+    );
+    fake.searchObservations.mockResolvedValueOnce({ total: 5986, observations: rows });
+    fake.getTaxonLifecycle.mockResolvedValueOnce({
+      is_active: false,
+      current_synonymous_taxon_ids: [1579017],
+    });
+    fake.getControlledTermsSupplemental.mockResolvedValueOnce([
+      {
+        id: 1,
+        label: 'Life Stage',
+        multivalued: false,
+        values: [{ id: 2, label: 'Adult', blocking: false }],
+      },
+      {
+        id: 17,
+        label: 'Alive or Dead',
+        multivalued: false,
+        values: [{ id: 18, label: 'Alive', blocking: false }],
+      },
+    ]);
+
+    const result = await runToolContract(inaturalistSearchObservations, {
+      lat: 35.78,
+      lng: -83.58,
+      radius: 30_000,
+      taxon_id: 5112,
+      per_page: 201,
+      license: [],
+      term_id: [1],
+      term_value_id: [18],
+      captive: true,
+      acc_below: 100,
+      order_by: 'species_guess',
+      order: 'asc',
+    });
+
+    expect(result.isError).toBeFalsy();
+    const notice = (result.structuredContent as { notice?: string }).notice ?? '';
+    const fragments = [
+      'per_page 201 was clamped to 200.',
+      'radius 30000 was clamped to 20040.',
+      'license was empty and ignored',
+      'term_value_id 18 (Alive) belongs to term_id 17 (Alive or Dead)',
+      CAPTIVE_COHORT,
+      'taxon_id 5112 is inactive.',
+      'obscuration: ["none"]',
+      'order_by "species_guess"',
+      'repeat and skip',
+    ];
+    for (const fragment of fragments) {
+      expect(notice).toContain(fragment);
+    }
+    const indices = fragments.map((f) => notice.indexOf(f));
+    expect(indices).toEqual([...indices].sort((a, b) => a - b));
+    expect(notice).not.toContain('Raise page');
+    const text = contentText(result);
+    for (const fragment of fragments) {
+      expect(text).toContain(fragment);
+    }
+  });
+
+  it('reproduces live votes/random upstream shapes through INaturalistService and emits the warning on both surfaces', async () => {
+    // Non-monotonic IDs matching captures/obs-votes-asc-p1.json (total_results: 5986) and captures/obs-random-p1.json (total_results: 1545)
+    const votesIds = [398494277, 399115025, 399258326, 398206863, 409220788];
+    const randomIds = [379582419, 177443422, 177664112];
+    const http = createFetchMock([
+      {
+        match: /\/v1\/taxa\//,
+        respond: () =>
+          Response.json({
+            total_results: 1,
+            results: [{ id: 324726, is_active: true }],
+          }),
+      },
+      {
+        match: (req) => new URL(req.url).searchParams.get('order_by') === 'votes',
+        respond: () =>
+          Response.json({
+            total_results: 5986,
+            page: 1,
+            per_page: 5,
+            results: votesIds.map((id) => rawObservation({ id })),
+          }),
+      },
+      {
+        match: (req) => new URL(req.url).searchParams.get('order_by') === 'random',
+        respond: () =>
+          Response.json({
+            total_results: 1545,
+            page: 1,
+            per_page: 3,
+            results: randomIds.map((id) => rawObservation({ id })),
+          }),
+      },
+    ]);
+    vi.mocked(getINaturalistService).mockReturnValue(
+      new INaturalistService({
+        userAgent: 'inaturalist-mcp-server/test (+https://example.test)',
+        minRequestIntervalMs: 0,
+        maxConcurrentRequests: 4,
+        dailyRequestBudget: 1000,
+      }),
+    );
+    http.install();
+    try {
+      const votesResult = await runToolContract(inaturalistSearchObservations, {
+        taxon_id: 324726,
+        place_id: 31,
+        order_by: 'votes',
+        order: 'asc',
+        per_page: 5,
+      });
+      expect(votesResult.isError).toBeFalsy();
+      const votesNotice = (votesResult.structuredContent as { notice?: string }).notice ?? '';
+      expect(votesNotice).toContain('order_by "votes"');
+      expect(votesNotice).toContain('repeat and skip');
+      expect(votesNotice).not.toContain('Raise page');
+      expect(contentText(votesResult)).toContain(votesNotice);
+
+      const randomResult = await runToolContract(inaturalistSearchObservations, {
+        taxon_id: 121519,
+        place_id: 35,
+        order_by: 'random',
+        order: 'desc',
+        per_page: 3,
+      });
+      expect(randomResult.isError).toBeFalsy();
+      const randomNotice = (randomResult.structuredContent as { notice?: string }).notice ?? '';
+      expect(randomNotice).toContain('order_by "random"');
+      expect(randomNotice).toContain('repeat and skip');
+      expect(randomNotice).not.toContain('Raise page');
+      expect(contentText(randomResult)).toContain(randomNotice);
+    } finally {
+      http.restore();
+    }
+  });
+
+  it('drops "any ordering" paging claims from tool, order_by, page, and next_cursor descriptions', () => {
+    const descriptions = [
+      inaturalistSearchObservations.description,
+      inaturalistSearchObservations.input.shape.order_by.description ?? '',
+      inaturalistSearchObservations.input.shape.page.description ?? '',
+      inaturalistSearchObservations.output.shape.next_cursor.description ?? '',
+    ];
+    for (const desc of descriptions) {
+      expect(desc.toLowerCase()).not.toContain('any ordering');
+      expect(desc).toContain('votes');
+      expect(desc).toContain('species_guess');
+      expect(desc).toContain('geo_score');
+      expect(desc).toContain('random');
+    }
+  });
+
+  it('runs result_window_exceeded before applyLimit so rejected oversized pages emit zero clamp logs', async () => {
+    const ctx = createMockContext({ errors: inaturalistSearchObservations.errors });
+    const log = vi.spyOn(ctx.log, 'info');
+    const parsed = inaturalistSearchObservations.input.parse({
+      page: 51,
+      per_page: 201,
+      lat: 47.6,
+      lng: -122.3,
+      radius: 30_000,
+    });
+
+    await expect(inaturalistSearchObservations.handler(parsed, ctx)).rejects.toMatchObject({
+      code: JsonRpcErrorCode.ValidationError,
+      data: { reason: 'result_window_exceeded' },
+    });
+    expect(fake.searchObservations).not.toHaveBeenCalled();
+    expect(log).not.toHaveBeenCalledWith('Read limit clamped', expect.anything());
   });
 });

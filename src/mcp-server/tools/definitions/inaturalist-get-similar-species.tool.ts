@@ -17,6 +17,7 @@ import {
   captiveCohortNotice,
   dateRangeInputShape,
   observationFilterInputShape,
+  optionsSentence,
   resolveArea,
   resolveDateRange,
 } from '@/mcp-server/tools/observation-filters.js';
@@ -54,7 +55,7 @@ const SimilarSpeciesSchema = z
 
 export const inaturalistGetSimilarSpecies = tool('inaturalist_get_similar_species', {
   description:
-    'List related taxa ranked by observations carrying current, non-hidden identifications of both taxa. Shared identifications establish neither a correction nor its direction. The list of visually similar organisms is not exhaustive. Scope it to an area in exactly one form (place_id, the lat/lng/radius triple in kilometres, or a four-corner bounding box), or leave the area off for global results. The taxon must be a genus or finer (genus, species, or below). Resolve the organism name to a taxon id with inaturalist_resolve_name first. To inspect a pair, pass both ids in ident_taxon_id to inaturalist_search_observations with the same area, dates, quality_grade and captive setting, then read the threads with inaturalist_get_observation.',
+    'List related taxa ranked by observations carrying current, non-hidden identifications of both taxa. Shared identifications establish neither a correction nor its direction. The list of visually similar organisms is not exhaustive. Scope it to an area in exactly one form (place_id, the lat/lng/radius triple in kilometres, or a four-corner bounding box), or leave the area off for global results. Defaults to research-grade, wild-only records and echoes those defaults back. The taxon must be a genus or finer (genus, species, or below). Resolve the organism name to a taxon id with inaturalist_resolve_name first. To inspect a pair, pass both ids in ident_taxon_id to inaturalist_search_observations with the same area, dates, quality_grade and captive setting, then read the threads with inaturalist_get_observation.',
   annotations: { readOnlyHint: true, openWorldHint: true },
 
   input: z.object({
@@ -85,6 +86,12 @@ export const inaturalistGetSimilarSpecies = tool('inaturalist_get_similar_specie
   }),
 
   enrichment: {
+    applied_filters: z
+      .object({
+        quality_grade: z.array(z.string()).describe('Identification tiers actually searched.'),
+        captive: z.boolean().describe('Captive-only when true, wild-only when false.'),
+      })
+      .describe('The server-applied defaults that determine what this answer means.'),
     totalCount: z
       .number()
       .describe('How many look-alikes upstream returned, before the limit was applied.'),
@@ -107,6 +114,13 @@ export const inaturalistGetSimilarSpecies = tool('inaturalist_get_similar_specie
       .describe(
         'Taxon status and guidance when no look-alikes are recorded or the limit cut the set.',
       ),
+  },
+
+  enrichmentTrailer: {
+    applied_filters: {
+      render: (filters) =>
+        `**Applied filters:** quality_grade ${filters.quality_grade.join(', ')} · captive: ${filters.captive}`,
+    },
   },
 
   errors: [
@@ -159,10 +173,16 @@ export const inaturalistGetSimilarSpecies = tool('inaturalist_get_similar_specie
   ],
 
   async handler(requestedInput, ctx) {
-    requestedInput = {
-      ...requestedInput,
-      quality_grade: [...new Set(requestedInput.quality_grade)],
-    };
+    const area = resolveArea(requestedInput);
+    if (!area.ok) {
+      throw ctx.fail('invalid_geography', area.message);
+    }
+
+    const dates = resolveDateRange(requestedInput);
+    if (!dates.ok) {
+      throw ctx.fail('inverted_date_range', dates.message);
+    }
+
     const { applied, notice: limitNotice } = applyLimit(
       requestedInput.limit,
       SERVED_CAPS.similarSpecies,
@@ -170,21 +190,16 @@ export const inaturalistGetSimilarSpecies = tool('inaturalist_get_similar_specie
       'inaturalist_get_similar_species',
       'limit',
     );
-    const input = { ...requestedInput, limit: applied };
-    const area = resolveArea(input);
-    if (!area.ok) {
-      throw ctx.fail('invalid_geography', area.message);
-    }
+    const input = {
+      ...requestedInput,
+      quality_grade: [...new Set(requestedInput.quality_grade)],
+      limit: applied,
+    };
     const radiusNotice = radiusClampNotice(
       area.radiusClamp,
       ctx,
       'inaturalist_get_similar_species',
     );
-
-    const dates = resolveDateRange(input);
-    if (!dates.ok) {
-      throw ctx.fail('inverted_date_range', dates.message);
-    }
 
     const params: QueryParams = {
       ...area.value,
@@ -211,22 +226,29 @@ export const inaturalistGetSimilarSpecies = tool('inaturalist_get_similar_specie
     const shown = similar.slice(0, input.limit);
     ctx.enrich.total(similar.length);
     // The baseline disclosure rides every path — the enrichment block declares
-    // these three as required, and `ctx.enrich.truncated` below overwrites them
-    // on the one path where the limit actually cut the set.
-    ctx.enrich({ truncated: false, shown: shown.length, cap: input.limit });
+    // these four as required, and `ctx.enrich.truncated` below overwrites the
+    // truncation trio on the one path where the limit actually cut the set.
+    ctx.enrich({
+      applied_filters: { quality_grade: input.quality_grade, captive: input.captive },
+      truncated: false,
+      shown: shown.length,
+      cap: input.limit,
+    });
 
     if (shown.length === 0) {
-      // Names only the scoping filters the call supplied.
-      const scope = [
-        ...(Object.keys(area.value).length > 0 ? ['the area filter'] : []),
-        ...(input.d1 !== undefined || input.d2 !== undefined ? ['the d1/d2 range'] : []),
-      ];
+      // Names the searched quality_grade and only the widening steps that apply.
+      const widening = optionsSentence([
+        ...(Object.keys(area.value).length > 0 ? ['drop the area filter'] : []),
+        ...(input.d1 !== undefined || input.d2 !== undefined ? ['drop the d1/d2 range'] : []),
+        ...(input.captive || input.quality_grade.includes('needs_id')
+          ? []
+          : ['add "needs_id" to quality_grade']),
+      ]);
       ctx.enrich.notice(
         [
           leadNotices,
-          scope.length === 0
-            ? 'No related taxa were returned for these filters.'
-            : `No related taxa were returned for these filters. Re-run without ${scope.join(' and ')} to broaden the result.`,
+          `No related taxa were returned for quality_grade ${input.quality_grade.join(', ')}.`,
+          widening,
         ]
           .filter(Boolean)
           .join(' '),
