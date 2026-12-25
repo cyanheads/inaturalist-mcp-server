@@ -58,14 +58,20 @@ export type RawTaxon = {
   matched_term?: string | null;
   default_photo?: RawPhoto | null;
   /** False once a taxonomic change retires the taxon. */
-  is_active?: boolean;
+  is_active?: boolean | null;
   /** The taxa that replace a retired one: null while active, `[]` when none is recorded. */
   current_synonymous_taxon_ids?: number[] | null;
+};
+
+export type RawTaxonChange = {
+  id?: number;
+  type?: string | null;
 };
 
 export type RawIdentification = {
   id?: number;
   taxon?: RawTaxon | null;
+  taxon_change?: RawTaxonChange | null;
   user?: { login?: string | null } | null;
   current?: boolean;
   category?: string | null;
@@ -135,6 +141,7 @@ export type RawObservation = {
   ofvs?: RawObservationFieldValue[] | null;
   user?: { login?: string | null } | null;
   identifications_count?: number | null;
+  comments_count?: number | null;
   num_identification_agreements?: number | null;
   num_identification_disagreements?: number | null;
   identification_disagreements_count?: number | null;
@@ -176,6 +183,7 @@ export type RawControlledTerm = {
 
 export type RawPopularFieldValue = {
   count?: number | null;
+  month_of_year?: Record<string, number> | null;
   controlled_attribute?: { id?: number; label?: string | null } | null;
   controlled_value?: { id?: number; label?: string | null } | null;
 };
@@ -281,6 +289,17 @@ export type TaxonSummary = {
   iconic_taxon_name: string | null;
 };
 
+/** The taxon slice carried on an identification, adding lifecycle status. */
+export type IdentificationTaxon = TaxonSummary & {
+  is_active: boolean | null;
+};
+
+/** Taxonomic change (e.g. TaxonSwap, TaxonSplit) that generated an identification. */
+export type TaxonChange = {
+  id: number;
+  type: string | null;
+};
+
 /** A standalone taxon result — a resolve-name candidate or a ranked species row. */
 export type TaxonRecord = TaxonSummary & {
   rank_level?: number;
@@ -296,7 +315,8 @@ export type Coordinate = {
 
 export type ProjectedIdentification = {
   id: number;
-  taxon: TaxonSummary | null;
+  taxon: IdentificationTaxon | null;
+  taxon_change: TaxonChange | null;
   by: string | null;
   current: boolean;
   category: string | null;
@@ -360,6 +380,7 @@ export type ProjectedObservation = {
   identifications_count: number;
   agreements: number;
   disagreements: number;
+  comments_count: number | null;
   community_taxon_id: number | null;
   /** In upstream order; absent when upstream sent no `outlinks` array. */
   outlinks?: ProjectedOutlink[];
@@ -523,6 +544,16 @@ export type LeaderboardEntry = {
 export type HistogramBucket = {
   key: string;
   count: number;
+};
+
+/** One annotation attribute/value pair's monthly phenology curve from `/observations/popular_field_values`. */
+export type AnnotationSeries = {
+  attribute: string | null;
+  term_id: number | null;
+  value: string | null;
+  term_value_id: number | null;
+  total: number;
+  buckets: HistogramBucket[];
 };
 
 /** Which record kind a `/search` hit or a taxon autocomplete hit resolved to. */

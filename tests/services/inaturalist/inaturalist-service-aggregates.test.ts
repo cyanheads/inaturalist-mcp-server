@@ -474,3 +474,228 @@ describe('getTaxon', () => {
     }
   });
 });
+
+describe('getAnnotationSeries & popular_field_values 1h cache (#106, F5)', () => {
+  it('forwards every histogram cohort filter to observations/popular_field_values and rejects interval/date_field', async () => {
+    const http = createFetchMock([
+      {
+        match: /\/observations\/popular_field_values/,
+        respond: () => Response.json({ total_results: 0, page: 1, per_page: 0, results: [] }),
+      },
+    ]);
+    http.install();
+    try {
+      const service = newService();
+      const ctx = createMockContext();
+
+      await service.getAnnotationSeries(
+        {
+          taxon_id: 48662,
+          place_id: 31,
+          d1: '2020-01-01',
+          d2: '2020-12-31',
+          created_d1: '2020-01-01',
+          created_d2: '2021-01-01',
+          quality_grade: ['research'],
+          captive: false,
+          user_login: 'kueda',
+          project_id: 227779,
+          iconic_taxa: ['Insecta'],
+          term_id: [1],
+          term_value_id: [6],
+        },
+        ctx,
+      );
+      await service.getAnnotationSeries({ lat: 40.0, lng: -83.0, radius: 50, user_id: 1 }, ctx);
+      await service.getAnnotationSeries(
+        { nelat: 34.5, nelng: -117.5, swlat: 33.5, swlng: -118.5 },
+        ctx,
+      );
+
+      expect(http.calls).toHaveLength(3);
+      const firstUrl = new URL(http.calls[0]!.request.url);
+      expect(firstUrl.pathname).toBe('/v1/observations/popular_field_values');
+      expect(Object.fromEntries(firstUrl.searchParams)).toEqual({
+        captive: 'false',
+        created_d1: '2020-01-01',
+        created_d2: '2021-01-01',
+        d1: '2020-01-01',
+        d2: '2020-12-31',
+        iconic_taxa: 'Insecta',
+        place_id: '31',
+        project_id: '227779',
+        quality_grade: 'research',
+        taxon_id: '48662',
+        term_id: '1',
+        term_value_id: '6',
+        user_login: 'kueda',
+      });
+      expect(Object.fromEntries(new URL(http.calls[1]!.request.url).searchParams)).toEqual({
+        lat: '40',
+        lng: '-83',
+        radius: '50',
+        user_id: '1',
+      });
+      expect(Object.fromEntries(new URL(http.calls[2]!.request.url).searchParams)).toEqual({
+        nelat: '34.5',
+        nelng: '-117.5',
+        swlat: '33.5',
+        swlng: '-118.5',
+      });
+
+      await expect(service.getAnnotationSeries({ interval: 'month_of_year' }, ctx)).rejects.toThrow(
+        /allowlist/,
+      );
+      await expect(service.getAnnotationSeries({ date_field: 'observed' }, ctx)).rejects.toThrow(
+        /allowlist/,
+      );
+    } finally {
+      http.restore();
+    }
+  });
+
+  it('sorts series descending by total with deterministic term_id/term_value_id tie-breaking', async () => {
+    // Tied rows modeled on 04-monarch-ohio-needs-id.json plus an out-of-order larger row
+    const http = createFetchMock([
+      {
+        match: /\/observations\/popular_field_values/,
+        respond: () =>
+          Response.json({
+            total_results: 4,
+            results: [
+              {
+                count: 3,
+                month_of_year: { '7': 1, '8': 2 },
+                controlled_attribute: { id: 1, label: 'Life Stage' },
+                controlled_value: { id: 7, label: 'Egg' },
+              },
+              {
+                count: 3,
+                month_of_year: { '8': 1, '9': 2 },
+                controlled_attribute: { id: 1, label: 'Life Stage' },
+                controlled_value: { id: 2, label: 'Adult' },
+              },
+              {
+                count: 10,
+                month_of_year: { '8': 10 },
+                controlled_attribute: { id: 17, label: 'Alive or Dead' },
+                controlled_value: { id: 18, label: 'Alive' },
+              },
+              {
+                count: 3,
+                month_of_year: { '6': 1, '8': 2 },
+                controlled_attribute: { id: 1, label: 'Life Stage' },
+                controlled_value: { id: 6, label: 'Larva' },
+              },
+            ],
+          }),
+      },
+    ]);
+    http.install();
+    try {
+      const series = await newService().getAnnotationSeries(
+        { taxon_id: 48662 },
+        createMockContext(),
+      );
+      expect(series.map((s) => [s.total, s.term_id, s.term_value_id])).toEqual([
+        [10, 17, 18],
+        [3, 1, 2],
+        [3, 1, 6],
+        [3, 1, 7],
+      ]);
+    } finally {
+      http.restore();
+    }
+  });
+
+  it('caches observations/popular_field_values for 1 hour across both getAnnotationSeries and getObservedUsage', async () => {
+    vi.useFakeTimers();
+    const http = createFetchMock([
+      {
+        match: /\/observations\/popular_field_values/,
+        respond: () =>
+          Response.json({
+            total_results: 1,
+            results: [
+              {
+                count: 42,
+                month_of_year: { '8': 42 },
+                controlled_attribute: { id: 1, label: 'Life Stage' },
+                controlled_value: { id: 6, label: 'Larva' },
+              },
+            ],
+          }),
+      },
+    ]);
+    http.install();
+    try {
+      const service = newService();
+      const ctx = createMockContext();
+
+      // Same cohort query hits once and serves the repeat from the 1 h cache
+      await service.getAnnotationSeries({ taxon_id: 48662, place_id: 31 }, ctx);
+      await service.getAnnotationSeries({ taxon_id: 48662, place_id: 31 }, ctx);
+      expect(http.calls).toHaveLength(1);
+
+      // Different cohort gets a distinct cache key
+      await service.getAnnotationSeries({ taxon_id: 48662, place_id: 14 }, ctx);
+      expect(http.calls).toHaveLength(2);
+
+      // getObservedUsage shares the same 1 h TTL on observations/popular_field_values
+      await service.getObservedUsage(48662, ctx);
+      await service.getObservedUsage(48662, ctx);
+      expect(http.calls).toHaveLength(3);
+
+      // After 1 h (3,600s) the cache entry expires and re-fetches
+      await vi.advanceTimersByTimeAsync(3_600_000 + 1_000);
+      await service.getAnnotationSeries({ taxon_id: 48662, place_id: 31 }, ctx);
+      expect(http.calls).toHaveLength(4);
+    } finally {
+      http.restore();
+    }
+  });
+
+  it.each([
+    [{ taxon_id: 999999999 }, 'Unknown taxon_id 999999999', 'unknown_taxon_id'],
+    [{ place_id: 999999999 }, 'Unknown place_id 999999999', 'unknown_place_id'],
+    [{ user_id: 999999999 }, 'Unknown user_id 999999999', 'unknown_user'],
+    [{ project_id: 999999999 }, 'Unknown project_id: [999999999]', 'unknown_project_id'],
+  ] as const)(
+    'maps nonretryable 422 errors on getAnnotationSeries: %j',
+    async (filter, message, reason) => {
+      const http = createFetchMock([
+        {
+          match: () => true,
+          respond: () => Response.json({ error: message, status: 422 }, { status: 422 }),
+        },
+      ]);
+      http.install();
+      try {
+        await expect(
+          newService().getAnnotationSeries(filter, createMockContext()),
+        ).rejects.toMatchObject({ data: { reason, retryable: false } });
+        expect(http.calls).toHaveLength(1);
+      } finally {
+        http.restore();
+      }
+    },
+  );
+
+  it.each([
+    ['null', () => Response.json(null)],
+    ['non-array results', () => Response.json({ results: 123 })],
+  ] as const)(
+    'rejects malformed popular_field_values envelope (%s) with SerializationError',
+    async (_label, respond) => {
+      const http = createFetchMock([{ match: () => true, respond }]);
+      http.install();
+      try {
+        await expect(
+          newService().getAnnotationSeries({ taxon_id: 48662 }, createMockContext()),
+        ).rejects.toMatchObject({ code: -32070 });
+      } finally {
+        http.restore();
+      }
+    },
+  );
+});

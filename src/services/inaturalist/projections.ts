@@ -7,11 +7,13 @@
  */
 
 import type {
+  AnnotationSeries,
   BoundingBox,
   ConservationStatus,
   ControlledTerm,
   Coordinate,
   HistogramBucket,
+  IdentificationTaxon,
   LeaderboardEntry,
   LeaderboardKind,
   ObservationExpansion,
@@ -42,11 +44,13 @@ import type {
   RawPopularFieldValue,
   RawSound,
   RawTaxon,
+  RawTaxonChange,
   RawTaxonCount,
   RawTaxonDocument,
   ResolvedCandidate,
   SimilarSpecies,
   SpeciesCount,
+  TaxonChange,
   TaxonChild,
   TaxonLineage,
   TaxonRecord,
@@ -268,12 +272,34 @@ function hiddenFlag(raw: { hidden?: boolean | undefined }): { hidden?: boolean }
   return typeof raw.hidden === 'boolean' ? { hidden: raw.hidden } : {};
 }
 
+/** The taxon slice carried on an identification, adding lifecycle status. */
+export function projectIdentificationTaxon(
+  raw: RawTaxon | null | undefined,
+): IdentificationTaxon | null {
+  const summary = projectTaxonSummary(raw);
+  if (!summary || !raw) return null;
+  return {
+    ...summary,
+    is_active: typeof raw.is_active === 'boolean' ? raw.is_active : null,
+  };
+}
+
+/** Projects a taxon change record that generated an identification. */
+export function projectTaxonChange(raw: RawTaxonChange | null | undefined): TaxonChange | null {
+  if (!raw || typeof raw.id !== 'number') return null;
+  return {
+    id: raw.id,
+    type: raw.type ?? null,
+  };
+}
+
 /** Public proposal fields shared by the observation thread and identification index. */
 export function proposalFields(
   raw: Omit<RawIdentification, 'current' | 'vision' | 'hidden'> & { hidden?: boolean | undefined },
 ) {
   return {
-    taxon: projectTaxonSummary(raw.taxon),
+    taxon: projectIdentificationTaxon(raw.taxon),
+    taxon_change: projectTaxonChange(raw.taxon_change),
     by: raw.user?.login ?? null,
     category: raw.category ?? null,
     disagreement: raw.disagreement ?? null,
@@ -463,6 +489,7 @@ export function projectObservation(
     identifications_count: raw.identifications_count ?? 0,
     agreements: raw.num_identification_agreements ?? 0,
     disagreements: raw.num_identification_disagreements ?? 0,
+    comments_count: raw.comments_count ?? null,
     community_taxon_id: raw.community_taxon_id ?? null,
     ...(Array.isArray(raw.outlinks)
       ? {
@@ -567,6 +594,31 @@ export function projectObservedUsage(raw: RawPopularFieldValue): ObservedUsage {
     value: raw.controlled_value?.label ?? null,
     term_value_id: raw.controlled_value?.id ?? null,
     count: raw.count ?? 0,
+  };
+}
+
+const MONTH_KEYS = ['1', '2', '3', '4', '5', '6', '7', '8', '9', '10', '11', '12'] as const;
+
+/**
+ * Projects one `/observations/popular_field_values` row into a twelve-month
+ * phenology curve in ascending month order ("1"…"12"). Upstream `count` is
+ * preserved as `total` even when undated casual records push it above the
+ * 12-month sum; the bucket sum is used only when `count` is absent.
+ */
+export function projectAnnotationSeries(raw: RawPopularFieldValue): AnnotationSeries {
+  const months = raw.month_of_year;
+  const buckets: HistogramBucket[] = MONTH_KEYS.map((key) => {
+    const value = months && Object.hasOwn(months, key) ? months[key] : undefined;
+    return { key, count: typeof value === 'number' && Number.isFinite(value) ? value : 0 };
+  });
+  const bucketSum = buckets.reduce((sum, bucket) => sum + bucket.count, 0);
+  return {
+    attribute: raw.controlled_attribute?.label ?? null,
+    term_id: raw.controlled_attribute?.id ?? null,
+    value: raw.controlled_value?.label ?? null,
+    term_value_id: raw.controlled_value?.id ?? null,
+    total: typeof raw.count === 'number' && Number.isFinite(raw.count) ? raw.count : bucketSum,
+    buckets,
   };
 }
 

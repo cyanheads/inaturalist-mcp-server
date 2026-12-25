@@ -911,3 +911,426 @@ describe('format()', () => {
     ]);
   });
 });
+
+/**
+ * Builds a raw `/v1/taxa/53207` (*Senecio*) payload matching the live capture's
+ * 1,341 children in descending `observations_count` order (~140 KB projected
+ * children section, ~8.4 KB full profile with `children_limit: 20`).
+ */
+function rawSenecioDocument(childCount = 1341) {
+  const children = Array.from({ length: childCount }, (_, i) => {
+    if (i === 0) {
+      return {
+        id: 53211,
+        name: 'Senecio vulgaris',
+        rank: 'species',
+        preferred_common_name: 'common groundsel',
+        observations_count: 83_295,
+      };
+    }
+    if (i === 1) {
+      return {
+        id: 55607,
+        name: 'Senecio inaequidens',
+        rank: 'species',
+        preferred_common_name: 'narrow-leaved ragwort',
+        observations_count: 32_958,
+      };
+    }
+    if (i === childCount - 1) {
+      return {
+        id: 1_708_790,
+        name: 'Senecio olympicus',
+        rank: 'species',
+        preferred_common_name: null,
+        observations_count: 0,
+      };
+    }
+    return {
+      id: 200_000 + i,
+      name: `Senecio species-${i}`,
+      rank: 'species',
+      preferred_common_name: i < 200 ? `Ragwort ${i}` : null,
+      observations_count: Math.max(0, 16_000 - i * 12),
+    };
+  });
+  return rawTaxonDocument({
+    id: 53207,
+    name: 'Senecio',
+    rank: 'genus',
+    rank_level: 20,
+    preferred_common_name: 'Ragworts and Groundsels',
+    iconic_taxon_name: 'Plantae',
+    observations_count: 250_000,
+    children,
+  });
+}
+
+describe('children paging', () => {
+  it('validates children_limit (uncapped >= 1) and children_offset (optional >= 0, no Zod default)', () => {
+    const { children_limit, children_offset } = inaturalistGetTaxon.input.shape;
+    expect(children_limit.safeParse(0).success).toBe(false);
+    expect(children_limit.safeParse(-5).success).toBe(false);
+    expect(children_limit.safeParse(1.5).success).toBe(false);
+    expect(children_limit.safeParse(1).success).toBe(true);
+    expect(children_limit.safeParse(5000).success).toBe(true);
+
+    expect(children_offset.safeParse(-1).success).toBe(false);
+    expect(children_offset.safeParse(1.5).success).toBe(false);
+    expect(children_offset.safeParse(0).success).toBe(true);
+    expect(children_offset.safeParse(undefined)).toMatchObject({
+      success: true,
+      data: undefined,
+    });
+
+    const parsed = inaturalistGetTaxon.input.parse({ taxon_id: 53207 });
+    expect(parsed.children_offset).toBeUndefined();
+
+    expect(inaturalistGetTaxon.output.shape.children_total).toBeDefined();
+    expect(inaturalistGetTaxon.output.shape.next_children_offset).toBeDefined();
+    expect('children_total' in (inaturalistTaxonResource.output?.shape ?? {})).toBe(false);
+    expect('next_children_offset' in (inaturalistTaxonResource.output?.shape ?? {})).toBe(false);
+  });
+
+  it('rejects children_limit or explicit children_offset: 0 pre-I/O when sections omits children', async () => {
+    for (const extra of [
+      { children_limit: 10 },
+      { children_offset: 0 },
+      { children_limit: 10, children_offset: 0 },
+    ]) {
+      const result = await runToolContract(inaturalistGetTaxon, {
+        taxon_id: 53207,
+        sections: ['taxonomy'],
+        ...extra,
+      });
+      expect(result.isError).toBe(true);
+      expect(result.structuredContent).toMatchObject({
+        error: {
+          code: JsonRpcErrorCode.ValidationError,
+          data: { reason: 'children_paging_not_applicable' },
+        },
+      });
+    }
+    expect(fake.getTaxon).not.toHaveBeenCalled();
+  });
+
+  it('still fails as unknown_section before children_paging_not_applicable on a mistyped section', async () => {
+    const result = await runToolContract(inaturalistGetTaxon, {
+      taxon_id: 53207,
+      sections: ['childern'],
+      children_limit: 10,
+    });
+    expect(result.isError).toBe(true);
+    expect(result.structuredContent).toMatchObject({
+      error: {
+        code: JsonRpcErrorCode.ValidationError,
+        data: { reason: 'unknown_section' },
+      },
+    });
+    expect(fake.getTaxon).not.toHaveBeenCalled();
+  });
+
+  it('omits children_total, next_children_offset, and truncated when sections omits children', async () => {
+    fake.getTaxon.mockResolvedValue(projectedTaxonDocument());
+    const result = await runToolContract(inaturalistGetTaxon, {
+      taxon_id: 48662,
+      sections: ['taxonomy'],
+    });
+    expect(result.isError).toBeFalsy();
+    expect(result.structuredContent).not.toHaveProperty('children_total');
+    expect(result.structuredContent).not.toHaveProperty('next_children_offset');
+    expect(result.structuredContent).not.toHaveProperty('truncated');
+  });
+
+  it('pages Senecio (53207, 1,341 children) across outline, full profile, slices, final page, and past-end with 1 upstream fetch', async () => {
+    const http = createFetchMock([
+      {
+        match: 'https://api.inaturalist.org/v1/taxa/53207',
+        respond: () => Response.json({ total_results: 1, results: [rawSenecioDocument()] }),
+      },
+    ]);
+    vi.mocked(getINaturalistService).mockReturnValue(
+      new INaturalistService({
+        userAgent: 'test',
+        minRequestIntervalMs: 0,
+        maxConcurrentRequests: 4,
+        dailyRequestBudget: 10,
+      }),
+    );
+    http.install();
+    try {
+      const rootCtx = createMockContext({ errors: inaturalistGetTaxon.errors });
+      const callCtx = () =>
+        Object.assign(createMockContext({ errors: inaturalistGetTaxon.errors }), {
+          state: rootCtx.state,
+        });
+
+      // 1. Unpaged full request overflows to outline with child count + children_limit/children_offset guidance.
+      const outlineCtx = callCtx();
+      const outline = await inaturalistGetTaxon.handler(
+        inaturalistGetTaxon.input.parse({ taxon_id: 53207 }),
+        outlineCtx,
+      );
+      expect(outline.kind).toBe('outline');
+      expect(outline.sections?.[0]?.name).toBe('children');
+      expect(outline.notice).toMatch(/^Record too large to inline\./);
+      expect(outline.notice).toContain('1341');
+      expect(outline.notice).toContain('children_limit');
+      expect(outline.notice).toContain('children_offset');
+      expect(outline).not.toHaveProperty('children_total');
+      expect(outline).not.toHaveProperty('next_children_offset');
+      expect(getEnrichment(outlineCtx).truncated).toBeUndefined();
+      expect(http.calls).toHaveLength(1);
+
+      // 2. children_limit: 20 slices before outlineOnOverflow and returns kind: full from cache.
+      const page1Ctx = callCtx();
+      const page1 = await inaturalistGetTaxon.handler(
+        inaturalistGetTaxon.input.parse({ taxon_id: 53207, children_limit: 20 }),
+        page1Ctx,
+      );
+      expect(page1.kind).toBe('full');
+      expect(page1.children).toHaveLength(20);
+      expect(page1.children?.[0]).toMatchObject({ id: 53211, name: 'Senecio vulgaris' });
+      expect(page1.children?.[1]).toMatchObject({ id: 55607, name: 'Senecio inaequidens' });
+      expect(page1).toMatchObject({ children_total: 1341, next_children_offset: 20 });
+      expect(page1.notice).toBeUndefined();
+      expect(getEnrichment(page1Ctx)).toMatchObject({ sections_applied: [], truncated: true });
+      const page1Text = (inaturalistGetTaxon.format?.(page1) ?? [])
+        .map((b) => ('text' in b ? b.text : ''))
+        .join('\n');
+      expect(page1Text).toContain('children_total 1341');
+      expect(page1Text).toContain('next_children_offset 20');
+      expect(http.calls).toHaveLength(1);
+
+      // 3. Page 2 via sections: ["children"] + children_offset: 20, children_limit: 20.
+      const page2Ctx = callCtx();
+      const page2 = await inaturalistGetTaxon.handler(
+        inaturalistGetTaxon.input.parse({
+          taxon_id: 53207,
+          sections: ['children'],
+          children_limit: 20,
+          children_offset: 20,
+        }),
+        page2Ctx,
+      );
+      expect(page2.kind).toBe('full');
+      expect(page2.children).toHaveLength(20);
+      expect(page2.children?.[0]?.id).toBe(200_020);
+      expect(page2).toMatchObject({ children_total: 1341, next_children_offset: 40 });
+      expect(page2.notice).toBeUndefined();
+      expect(getEnrichment(page2Ctx)).toMatchObject({
+        sections_applied: ['children'],
+        truncated: true,
+      });
+      expect(http.calls).toHaveLength(1);
+
+      // 4. Final partial page (offset 1340, limit 20 -> 1 remaining child, next_children_offset null).
+      const finalCtx = callCtx();
+      const finalPage = await inaturalistGetTaxon.handler(
+        inaturalistGetTaxon.input.parse({
+          taxon_id: 53207,
+          sections: ['children'],
+          children_limit: 20,
+          children_offset: 1340,
+        }),
+        finalCtx,
+      );
+      expect(finalPage.children).toHaveLength(1);
+      expect(finalPage.children?.[0]).toMatchObject({ id: 1_708_790, name: 'Senecio olympicus' });
+      expect(finalPage).toMatchObject({ children_total: 1341, next_children_offset: null });
+      expect(finalPage.notice).toBeUndefined();
+      expect(getEnrichment(finalCtx).truncated).toBe(false);
+
+      // 5. Past-end offset (1341) returns empty children, children_total 1341, next_children_offset null, and past-end notice.
+      const pastEndCtx = callCtx();
+      const pastEnd = await inaturalistGetTaxon.handler(
+        inaturalistGetTaxon.input.parse({
+          taxon_id: 53207,
+          sections: ['children'],
+          children_limit: 20,
+          children_offset: 1341,
+        }),
+        pastEndCtx,
+      );
+      expect(pastEnd.children).toEqual([]);
+      expect(pastEnd).toMatchObject({ children_total: 1341, next_children_offset: null });
+      expect(pastEnd.notice).toContain('children_offset 1341');
+      expect(pastEnd.notice).toContain('1341');
+      expect(pastEnd.notice).toContain('0–1340');
+      const pastEndText = (inaturalistGetTaxon.format?.(pastEnd) ?? [])
+        .map((b) => ('text' in b ? b.text : ''))
+        .join('\n');
+      expect(pastEndText).toContain(`> ${pastEnd.notice}`);
+      expect(pastEndText).toContain('children_total 1341 · shown 0 · next_children_offset null');
+      expect(pastEndText).not.toContain('_No child taxa published._');
+
+      // 6. Offset without children_limit returns all remaining children with next_children_offset null.
+      const tailCtx = callCtx();
+      const tail = await inaturalistGetTaxon.handler(
+        inaturalistGetTaxon.input.parse({
+          taxon_id: 53207,
+          sections: ['children'],
+          children_offset: 1335,
+        }),
+        tailCtx,
+      );
+      expect(tail.children).toHaveLength(6);
+      expect(tail).toMatchObject({ children_total: 1341, next_children_offset: null });
+      expect(tail.notice).toBeUndefined();
+
+      // 7. Empty sections: [] accepts children_limit as a full-profile request.
+      const emptySectionsCtx = callCtx();
+      const emptySections = await inaturalistGetTaxon.handler(
+        inaturalistGetTaxon.input.parse({
+          taxon_id: 53207,
+          sections: [],
+          children_limit: 5,
+        }),
+        emptySectionsCtx,
+      );
+      expect(emptySections.kind).toBe('full');
+      expect(emptySections.children).toHaveLength(5);
+      expect(emptySections).toMatchObject({ children_total: 1341, next_children_offset: 5 });
+
+      // 8. Resource remains untouched (full unsliced children, no paging fields) and reuses the same cache entry.
+      const resourceDoc = await inaturalistTaxonResource.handler({ taxon_id: '53207' }, rootCtx);
+      expect(resourceDoc.children).toHaveLength(1341);
+      expect(resourceDoc).not.toHaveProperty('children_total');
+      expect(resourceDoc).not.toHaveProperty('next_children_offset');
+      expect(http.calls).toHaveLength(1);
+    } finally {
+      http.restore();
+    }
+  });
+
+  it('handles a zero-child taxon (121519) cleanly at offset 0 vs past-end offset 1', async () => {
+    const rawZeroChild = rawTaxonDocument({
+      id: 121519,
+      name: 'Bombus affinis',
+      rank: 'species',
+      preferred_common_name: 'Rusty-patched Bumble Bee',
+    });
+    delete rawZeroChild.children;
+    const zeroChildDoc = projectTaxonDocument(rawZeroChild);
+    fake.getTaxon.mockResolvedValue(zeroChildDoc);
+
+    const atZero = await runToolContract(inaturalistGetTaxon, { taxon_id: 121519 });
+    expect(atZero.isError).toBeFalsy();
+    expect(atZero.structuredContent).toMatchObject({
+      kind: 'full',
+      children: [],
+      children_total: 0,
+      next_children_offset: null,
+      truncated: false,
+    });
+    expect(atZero.structuredContent).not.toHaveProperty('notice');
+    const zeroText = (atZero.content ?? []).map((b) => ('text' in b ? b.text : '')).join('\n');
+    expect(zeroText).toContain('_No child taxa published._');
+
+    const pastEnd = await runToolContract(inaturalistGetTaxon, {
+      taxon_id: 121519,
+      children_offset: 1,
+    });
+    expect(pastEnd.isError).toBeFalsy();
+    expect(pastEnd.structuredContent).toMatchObject({
+      kind: 'full',
+      children: [],
+      children_total: 0,
+      next_children_offset: null,
+      truncated: false,
+      notice: expect.stringContaining('children_offset 1'),
+    });
+    const notice = (pastEnd.structuredContent as { notice?: string }).notice ?? '';
+    expect(notice).toContain('children_total 0');
+    expect(notice).not.toContain('-1');
+  });
+
+  it('omits children_limit guidance on an outline when the taxon has zero children', async () => {
+    fake.getTaxon.mockResolvedValue(
+      projectedTaxonDocument({
+        children: [],
+        conservation: { statuses: oversizedConservationStatuses(300), global_status: null },
+      }),
+    );
+    const result = await runToolContract(inaturalistGetTaxon, { taxon_id: 48662 });
+    expect(result.isError).toBeFalsy();
+    expect(result.structuredContent).toMatchObject({
+      kind: 'outline',
+      notice: expect.stringMatching(/^Record too large to inline\./),
+    });
+    const notice = (result.structuredContent as { notice?: string }).notice ?? '';
+    expect(notice).not.toContain('children_limit');
+    expect(notice).not.toContain('children_offset');
+  });
+
+  it('keeps an accurate outline when children_limit is supplied and the profile still overflows', async () => {
+    const senecioDoc = projectTaxonDocument(rawSenecioDocument())!;
+    fake.getTaxon.mockResolvedValue(senecioDoc);
+
+    // 500 children is still > 24 KB on its own.
+    const stillTooBig = await runToolContract(inaturalistGetTaxon, {
+      taxon_id: 53207,
+      children_limit: 500,
+    });
+    expect(stillTooBig.isError).toBeFalsy();
+    expect(stillTooBig.structuredContent).toMatchObject({
+      kind: 'outline',
+      notice: expect.stringMatching(/^Record too large to inline\./),
+    });
+    const tooBigNotice = (stillTooBig.structuredContent as { notice?: string }).notice ?? '';
+    expect(tooBigNotice).toContain('1341');
+    expect(tooBigNotice).toContain('500');
+    expect(tooBigNotice).toContain('children_limit');
+    expect(stillTooBig.structuredContent).not.toHaveProperty('children_total');
+
+    // Other sections overflow even when children_limit shrinks children to 5.
+    fake.getTaxon.mockResolvedValue({
+      ...senecioDoc,
+      conservation: { statuses: oversizedConservationStatuses(300), global_status: null },
+    });
+    const otherOverflow = await runToolContract(inaturalistGetTaxon, {
+      taxon_id: 53207,
+      children_limit: 5,
+    });
+    expect(otherOverflow.isError).toBeFalsy();
+    expect(otherOverflow.structuredContent).toMatchObject({ kind: 'outline' });
+    const otherNotice = (otherOverflow.structuredContent as { notice?: string }).notice ?? '';
+    expect(otherNotice).toContain('1341');
+    expect(otherNotice).toContain('other sections');
+    expect(otherNotice).toContain('sections:["children"]');
+  });
+
+  it('composes inactiveTaxonNotice with past-end children_offset notice when summary is omitted', async () => {
+    fake.getTaxon.mockResolvedValue(
+      projectedTaxonDocument({
+        id: 21373,
+        name: 'Bufo bufo',
+        is_active: false,
+        current_synonymous_taxon_ids: [134693, 326296],
+      }),
+    );
+    const result = await runToolContract(inaturalistGetTaxon, {
+      taxon_id: 21373,
+      sections: ['children'],
+      children_offset: 5,
+    });
+    expect(result.isError).toBeFalsy();
+    expect(result.structuredContent).toMatchObject({
+      kind: 'full',
+      id: 21373,
+      children: [],
+      children_total: 1,
+      next_children_offset: null,
+      truncated: false,
+    });
+    const notice = (result.structuredContent as { notice?: string }).notice ?? '';
+    expect(notice).toContain(
+      'taxon_id 21373 is inactive. current_synonymous_taxon_ids 134693, 326296 (pass one as taxon_id for the current taxon).',
+    );
+    expect(notice).toContain('children_offset 5 is past the end');
+    expect(notice).toContain('valid offset 0');
+    const text = (result.content ?? []).map((b) => ('text' in b ? b.text : '')).join('\n');
+    expect(text).toContain(`> ${notice}`);
+    expect(text).not.toContain('_No child taxa published._');
+  });
+});

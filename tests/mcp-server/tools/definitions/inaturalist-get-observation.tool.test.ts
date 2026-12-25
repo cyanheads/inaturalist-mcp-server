@@ -1491,3 +1491,143 @@ describe('batch order follows the request', () => {
     );
   });
 });
+
+describe('taxon_change and taxon.is_active on observation detail (issue #102)', () => {
+  it('relays taxon_change and taxon.is_active verbatim on both surfaces for observation 249553734', async () => {
+    const retired = {
+      id: 5112,
+      name: 'Accipiter cooperii',
+      rank: 'species',
+      preferred_common_name: "Cooper's Hawk",
+      iconic_taxon_name: 'Aves',
+      is_active: false,
+    };
+    const active = {
+      id: 1579017,
+      name: 'Astur cooperii',
+      rank: 'species',
+      preferred_common_name: "Cooper's Hawk",
+      iconic_taxon_name: 'Aves',
+      is_active: true,
+    };
+    const record = rawObservation({
+      id: 249553734,
+      taxon: active,
+      community_taxon: active,
+      identifications: [
+        rawIdentification({
+          id: 558067180,
+          user: { login: 'mabrybiggs' },
+          current: true,
+          category: 'maverick',
+          disagreement: false,
+          taxon: retired,
+          taxon_change: null,
+        }),
+        rawIdentification({
+          id: 558049093,
+          user: { login: 'krack' },
+          current: false,
+          category: 'maverick',
+          disagreement: null,
+          taxon: retired,
+          taxon_change: null,
+        }),
+        rawIdentification({
+          id: 558876055,
+          user: { login: 'krack' },
+          current: true,
+          category: 'improving',
+          disagreement: true,
+          taxon: active,
+          taxon_change: { id: 147312, type: 'TaxonSwap' },
+        }),
+        rawIdentification({
+          id: 558966490,
+          user: { login: 'marlowe_karcher' },
+          current: true,
+          category: 'supporting',
+          disagreement: false,
+          taxon: active,
+          taxon_change: null,
+        }),
+      ],
+    });
+    const http = createFetchMock([
+      {
+        match: /api\.inaturalist\.org\/v1\/observations\/249553734$/,
+        respond: () => Response.json({ total_results: 1, results: [record] }),
+      },
+    ]);
+    vi.mocked(getINaturalistService).mockReturnValue(
+      new INaturalistService({
+        userAgent: 'inaturalist-mcp-server/test (+https://example.test)',
+        minRequestIntervalMs: 0,
+        maxConcurrentRequests: 4,
+        dailyRequestBudget: 1000,
+      }),
+    );
+    http.install();
+    try {
+      const result = await runToolContract(inaturalistGetObservation, {
+        observation_id: [249553734],
+      });
+      expect(result.isError).toBeFalsy();
+      expect(http.calls).toHaveLength(1);
+      const [obs] = (
+        result.structuredContent as {
+          observations: {
+            taxon: Record<string, unknown>;
+            identifications: Record<string, unknown>[];
+          }[];
+        }
+      ).observations;
+      expect(obs?.taxon).not.toHaveProperty('is_active');
+      expect(obs?.identifications).toMatchObject([
+        {
+          id: 558049093,
+          current: false,
+          category: 'maverick',
+          disagreement: null,
+          taxon_change: null,
+          taxon: { id: 5112, name: 'Accipiter cooperii', is_active: false },
+        },
+        {
+          id: 558067180,
+          current: true,
+          category: 'maverick',
+          disagreement: false,
+          taxon_change: null,
+          taxon: { id: 5112, name: 'Accipiter cooperii', is_active: false },
+        },
+        {
+          id: 558876055,
+          current: true,
+          category: 'improving',
+          disagreement: true,
+          taxon_change: { id: 147312, type: 'TaxonSwap' },
+          taxon: { id: 1579017, name: 'Astur cooperii', is_active: true },
+        },
+        {
+          id: 558966490,
+          current: true,
+          category: 'supporting',
+          disagreement: false,
+          taxon_change: null,
+          taxon: { id: 1579017, name: 'Astur cooperii', is_active: true },
+        },
+      ]);
+      for (const ident of obs?.identifications ?? []) {
+        expect(ident).not.toHaveProperty('own_observation');
+      }
+      const text = (result.content ?? [])
+        .map((block) => ('text' in block ? block.text : ''))
+        .join('\n');
+      expect(text).toContain('TaxonSwap #147312');
+      expect(text).toContain('inactive taxon');
+      expect(text).not.toContain('own_observation');
+    } finally {
+      http.restore();
+    }
+  });
+});

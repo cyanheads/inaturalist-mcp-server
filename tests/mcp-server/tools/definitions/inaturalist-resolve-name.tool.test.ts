@@ -6,6 +6,7 @@
  */
 
 import { JsonRpcErrorCode } from '@cyanheads/mcp-ts-core/errors';
+import { validateDefinitions } from '@cyanheads/mcp-ts-core/linter';
 import {
   createFetchMock,
   createMockContext,
@@ -26,6 +27,12 @@ import {
 } from '../../../helpers/fake-inaturalist-service.js';
 import { rawTaxon, resolvedCandidate } from '../../../helpers/fixtures.js';
 
+const { clampCounterAdd } = vi.hoisted(() => ({ clampCounterAdd: vi.fn() }));
+vi.mock('@cyanheads/mcp-ts-core/utils', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('@cyanheads/mcp-ts-core/utils')>()),
+  createCounter: () => ({ add: clampCounterAdd }),
+}));
+
 vi.mock('@/services/inaturalist/inaturalist-service.js', async (importOriginal) => {
   const actual =
     await importOriginal<typeof import('@/services/inaturalist/inaturalist-service.js')>();
@@ -35,6 +42,7 @@ vi.mock('@/services/inaturalist/inaturalist-service.js', async (importOriginal) 
 const fake = createFakeService();
 
 beforeEach(() => {
+  clampCounterAdd.mockClear();
   resetFakeService(fake);
   vi.mocked(getINaturalistService).mockReturnValue(asService(fake));
 });
@@ -753,6 +761,24 @@ describe('working 0.4.0 numeric and rank query characterization', () => {
         },
         respond: () => Response.json({ total_results: 0, page: 1, per_page: 10, results: [] }),
       },
+      {
+        match: (req) => {
+          const url = new URL(req.url);
+          return (
+            url.origin === 'https://api.inaturalist.org' &&
+            url.pathname === '/v1/search' &&
+            url.searchParams.get('sources') === 'taxa' &&
+            url.searchParams.get('q') === 'Danaus plexippus'
+          );
+        },
+        respond: () =>
+          Response.json({
+            total_results: 1,
+            page: 1,
+            per_page: 100,
+            results: [{ score: 7.5, type: 'Taxon', matches: ['Danaus'], record: monarchRaw }],
+          }),
+      },
     ]);
     vi.mocked(getINaturalistService).mockReturnValue(
       new INaturalistService({
@@ -819,7 +845,7 @@ describe('working 0.4.0 numeric and rank query characterization', () => {
           'No taxon of that rank matched that text. Re-run without rank, or list valid ranks with inaturalist_list_reference topic ranks.',
       });
 
-      expect(http.calls).toHaveLength(4);
+      expect(http.calls).toHaveLength(5);
     } finally {
       http.restore();
     }
@@ -931,7 +957,7 @@ describe('issue #81 — numeric taxon rank filter and isNumericTaxonQuery', () =
     });
   });
 
-  it('treats leading-zero, padded, zero, and negative queries as non-numeric text on explicit pages', async () => {
+  it('treats leading-zero, zero, and negative queries as non-numeric text on explicit pages', async () => {
     const http = createFetchMock([
       {
         match: (req) => new URL(req.url).origin === 'https://api.inaturalist.org',
@@ -948,7 +974,7 @@ describe('issue #81 — numeric taxon rank filter and isNumericTaxonQuery', () =
     );
     http.install();
     try {
-      for (const q of ['048662', ' 48662 ', '0', '-1']) {
+      for (const q of ['048662', '0', '-1']) {
         const result = await runToolContract(inaturalistResolveName, { q, page: 1, limit: 50 });
         expect(result.isError).toBeFalsy();
         expect(result.structuredContent).toMatchObject({
@@ -959,7 +985,7 @@ describe('issue #81 — numeric taxon rank filter and isNumericTaxonQuery', () =
         });
         expect((result.structuredContent as { notice?: string }).notice).toBeUndefined();
       }
-      expect(http.calls).toHaveLength(4);
+      expect(http.calls).toHaveLength(3);
       for (const call of http.calls) {
         expect(new URL(call.request.url).pathname).toBe('/v1/taxa');
       }
@@ -1107,4 +1133,724 @@ describe('issue #89 — blank_query rejection and non-alphanumeric miss guidance
       notice: expect.stringContaining('Page 2 is past the end'),
     });
   });
+});
+
+describe('fold-in F6 — pre-I/O result_window_exceeded runs before applyLimit', () => {
+  it('emits zero clamp logs and zero clamp counter increments when result_window_exceeded rejects an over-cap limit', async () => {
+    for (const args of [
+      { q: '48662', page: 500, limit: 35 },
+      { q: 'monarch', page: 21, limit: 501 },
+      { q: 'monarch', type: 'user' as const, page: 101, limit: 150 },
+    ]) {
+      clampCounterAdd.mockClear();
+      const ctx = createMockContext({ errors: inaturalistResolveName.errors });
+      const log = ctx.log as MockContextLogger;
+      const parsed = inaturalistResolveName.input.parse(args);
+
+      await expect(inaturalistResolveName.handler(parsed, ctx)).rejects.toMatchObject({
+        code: JsonRpcErrorCode.ValidationError,
+        data: { reason: 'result_window_exceeded' },
+      });
+      expect(log.calls.some((c) => c.msg.includes('Read limit clamped'))).toBe(false);
+      expect(clampCounterAdd).not.toHaveBeenCalled();
+    }
+    expect(fake.autocompleteTaxa).not.toHaveBeenCalled();
+    expect(fake.searchRecords).not.toHaveBeenCalled();
+  });
+});
+
+describe('issue #107 + F4 — broader taxon search fallback and trimmed q', () => {
+  const realService = (dailyRequestBudget = 1000) =>
+    new INaturalistService({
+      userAgent: 'inaturalist-mcp-server/test (+https://example.test)',
+      minRequestIntervalMs: 0,
+      maxConcurrentRequests: 4,
+      dailyRequestBudget,
+    });
+
+  /** Live-captured `/v1/search?sources=taxa&q=Coopers+hawk&per_page=100` payload shape. */
+  const coopersHawkSearch = {
+    total_results: 2,
+    page: 1,
+    per_page: 100,
+    results: [
+      {
+        score: 7.2269554,
+        type: 'Taxon',
+        matches: ['cooperii', "Cooper's", 'Hawk', 'Cooperův', 'Coopers'],
+        record: rawTaxon({
+          id: 1579017,
+          name: 'Astur cooperii',
+          rank: 'species',
+          rank_level: 10,
+          is_active: true,
+          preferred_common_name: "Cooper's Hawk",
+          observations_count: 168_636,
+          matched_term: 'Astur cooperii',
+        }),
+      },
+      {
+        score: 2.60206,
+        type: 'Taxon',
+        matches: ['cooperii', "Cooper's", 'Hawk', 'Coopers'],
+        record: rawTaxon({
+          id: 1589689,
+          name: 'Astur cooperii × atricapillus',
+          rank: 'hybrid',
+          rank_level: 10,
+          is_active: true,
+          preferred_common_name: "Cooper's Hawk × American Goshawk",
+          observations_count: 2,
+          matched_term: 'Astur cooperii × atricapillus',
+        }),
+      },
+    ],
+  };
+
+  /** Live-captured `/v1/search?sources=taxa&q=Blandings+turtle&per_page=100` payload shape (genus ranks ahead of species). */
+  const blandingsTurtleSearch = {
+    total_results: 2,
+    page: 1,
+    per_page: 100,
+    results: [
+      {
+        score: 6.2446976,
+        type: 'Taxon',
+        matches: ['Blandings', 'Blanding’s', 'Turtles', 'Blanding'],
+        record: rawTaxon({
+          id: 39884,
+          name: 'Emydoidea',
+          rank: 'genus',
+          rank_level: 20,
+          is_active: true,
+          preferred_common_name: 'Blanding’s Turtles',
+          observations_count: 17_565,
+          matched_term: 'Blandings Sumpskildpadde',
+        }),
+      },
+      {
+        score: 6.240649,
+        type: 'Taxon',
+        matches: ['blandingii', "Blanding's", 'Turtle', 'Blandings'],
+        record: rawTaxon({
+          id: 39885,
+          name: 'Emydoidea blandingii',
+          rank: 'species',
+          rank_level: 10,
+          is_active: true,
+          preferred_common_name: "Blanding's Turtle",
+          observations_count: 17_402,
+          matched_term: 'Emydoidea blandingii',
+        }),
+      },
+    ],
+  };
+
+  const textOf = (result: Awaited<ReturnType<typeof runToolContract>>) =>
+    (result.content ?? []).map((b) => ('text' in b ? b.text : '')).join('\n');
+
+  it('resolves "Coopers hawk" via broader taxon search fallback with score, notice, and 2 requests', async () => {
+    const http = createFetchMock([
+      {
+        match: (req) => new URL(req.url).pathname === '/v1/taxa/autocomplete',
+        respond: () => Response.json({ total_results: 0, page: 1, per_page: 10, results: [] }),
+      },
+      {
+        match: (req) => {
+          const url = new URL(req.url);
+          return (
+            url.pathname === '/v1/search' &&
+            url.searchParams.get('sources') === 'taxa' &&
+            url.searchParams.get('q') === 'Coopers hawk' &&
+            url.searchParams.get('per_page') === '100'
+          );
+        },
+        respond: () => Response.json(coopersHawkSearch),
+      },
+    ]);
+    vi.mocked(getINaturalistService).mockReturnValue(realService());
+    http.install();
+    try {
+      const result = await runToolContract(inaturalistResolveName, { q: 'Coopers hawk' });
+      expect(http.calls).toHaveLength(2);
+      expect(result.isError).toBeFalsy();
+      expect(result.structuredContent).toMatchObject({
+        found: true,
+        totalCount: 2,
+        shown: 2,
+        cap: 10,
+        truncated: false,
+        notice: expect.stringMatching(/broader/i),
+        candidates: [
+          {
+            kind: 'taxon',
+            id: 1579017,
+            name: 'Astur cooperii',
+            common_name: "Cooper's Hawk",
+            rank: 'species',
+            is_active: true,
+            score: 7.2269554,
+          },
+          { kind: 'taxon', id: 1589689, rank: 'hybrid', score: 2.60206 },
+        ],
+      });
+      const text = textOf(result);
+      expect(text).toContain('Astur cooperii');
+      expect(text).toContain('1579017');
+      expect(text).toContain('score 7.2269554');
+      expect(text).toMatch(/broader/i);
+      expect(text.toLowerCase()).not.toContain('page');
+    } finally {
+      http.restore();
+    }
+  });
+
+  it('filters fallback candidates by rank before slicing to limit ("Blandings turtle", rank: "species", limit: 1)', async () => {
+    const http = createFetchMock([
+      {
+        match: (req) => new URL(req.url).pathname === '/v1/taxa/autocomplete',
+        respond: () => Response.json({ total_results: 0, page: 1, per_page: 1, results: [] }),
+      },
+      {
+        match: (req) => {
+          const url = new URL(req.url);
+          return (
+            url.pathname === '/v1/search' &&
+            url.searchParams.get('sources') === 'taxa' &&
+            url.searchParams.get('q') === 'Blandings turtle' &&
+            url.searchParams.get('per_page') === '100'
+          );
+        },
+        respond: () => Response.json(blandingsTurtleSearch),
+      },
+    ]);
+    vi.mocked(getINaturalistService).mockReturnValue(realService());
+    http.install();
+    try {
+      const result = await runToolContract(inaturalistResolveName, {
+        q: 'Blandings turtle',
+        rank: 'species',
+        limit: 1,
+      });
+      expect(http.calls).toHaveLength(2);
+      expect(result.isError).toBeFalsy();
+      expect(result.structuredContent).toMatchObject({
+        found: true,
+        totalCount: 1,
+        shown: 1,
+        cap: 1,
+        truncated: false,
+        notice: expect.stringMatching(/broader/i),
+        candidates: [
+          {
+            kind: 'taxon',
+            id: 39885,
+            name: 'Emydoidea blandingii',
+            common_name: "Blanding's Turtle",
+            rank: 'species',
+            score: 6.240649,
+          },
+        ],
+      });
+      const text = textOf(result);
+      expect(text).toContain('Emydoidea blandingii');
+      expect(text).toContain('39885');
+      expect(text).not.toContain('39884');
+    } finally {
+      http.restore();
+    }
+  });
+
+  it('trims padded numeric taxon IDs (" 48662 ") to singleton autocomplete in 1 request with cap 30', async () => {
+    const monarchRaw = rawTaxon({
+      id: 48662,
+      name: 'Danaus plexippus',
+      rank: 'species',
+      rank_level: 10,
+      is_active: true,
+      preferred_common_name: 'Monarch',
+      observations_count: 575_088,
+      matched_term: null,
+    });
+    const http = createFetchMock([
+      {
+        match: (req) => {
+          const url = new URL(req.url);
+          return url.pathname === '/v1/taxa/autocomplete' && url.searchParams.get('q') === '48662';
+        },
+        respond: () =>
+          Response.json({ total_results: 1, page: 1, per_page: 10, results: [monarchRaw] }),
+      },
+    ]);
+    vi.mocked(getINaturalistService).mockReturnValue(realService());
+    http.install();
+    try {
+      const unpaged = await runToolContract(inaturalistResolveName, { q: ' 48662 ' });
+      expect(http.calls).toHaveLength(1);
+      expect(unpaged.structuredContent).toMatchObject({
+        found: true,
+        totalCount: 1,
+        shown: 1,
+        cap: 10,
+        truncated: false,
+        candidates: [{ id: 48662, name: 'Danaus plexippus', rank: 'species' }],
+      });
+
+      const paged = await runToolContract(inaturalistResolveName, {
+        q: ' 48662 ',
+        page: 1,
+        limit: 50,
+      });
+      expect(http.calls).toHaveLength(2);
+      expect(new URL(http.calls[1]!.request.url).pathname).toBe('/v1/taxa/autocomplete');
+      expect(paged.structuredContent).toMatchObject({
+        found: true,
+        totalCount: 1,
+        shown: 1,
+        cap: 30,
+        truncated: false,
+        notice: 'limit 50 was clamped to 30.',
+      });
+    } finally {
+      http.restore();
+    }
+  });
+
+  it('reports honest totalCount, truncated: true, and top-100 disclosure when ranked fallback has total_results > 100', async () => {
+    const hits = [
+      {
+        score: 8.1,
+        type: 'Taxon',
+        matches: ['hawk'],
+        record: rawTaxon({ id: 101, name: 'Accipiter one', rank: 'species', is_active: true }),
+      },
+      {
+        score: 7.9,
+        type: 'Taxon',
+        matches: ['hawk'],
+        record: rawTaxon({ id: 102, name: 'Accipiter', rank: 'genus', is_active: true }),
+      },
+      {
+        score: 7.5,
+        type: 'Taxon',
+        matches: ['hawk'],
+        record: rawTaxon({ id: 103, name: 'Accipiter two', rank: 'species', is_active: true }),
+      },
+    ];
+    const http = createFetchMock([
+      {
+        match: (req) => new URL(req.url).pathname === '/v1/taxa/autocomplete',
+        respond: () => Response.json({ total_results: 0, page: 1, per_page: 10, results: [] }),
+      },
+      {
+        match: (req) => new URL(req.url).pathname === '/v1/search',
+        respond: () => Response.json({ total_results: 250, page: 1, per_page: 100, results: hits }),
+      },
+    ]);
+    vi.mocked(getINaturalistService).mockReturnValue(realService());
+    http.install();
+    try {
+      const matched = await runToolContract(inaturalistResolveName, {
+        q: 'broad hawk',
+        rank: 'species',
+        limit: 10,
+      });
+      expect(matched.structuredContent).toMatchObject({
+        found: true,
+        totalCount: 2,
+        shown: 2,
+        cap: 10,
+        truncated: true,
+        notice: expect.stringMatching(/top 100 of 250/i),
+      });
+      const matchedText = textOf(matched);
+      expect(matchedText).toMatch(/top 100 of 250/i);
+      expect(matchedText).toMatch(/narrow q/i);
+      expect(matchedText.toLowerCase()).not.toContain('page');
+
+      const zeroMatched = await runToolContract(inaturalistResolveName, {
+        q: 'broad hawk',
+        rank: 'family',
+        limit: 10,
+      });
+      expect(zeroMatched.structuredContent).toMatchObject({
+        found: false,
+        totalCount: 0,
+        shown: 0,
+        cap: 10,
+        truncated: false,
+        guidance:
+          'No taxon of that rank matched that text. Re-run without rank, or list valid ranks with inaturalist_list_reference topic ranks.',
+        notice: expect.stringMatching(/top 100 of 250/i),
+      });
+      expect(textOf(zeroMatched)).toMatch(/top 100 of 250/i);
+    } finally {
+      http.restore();
+    }
+  });
+
+  it('suggests narrowing q and never page on truncated unranked fallback', async () => {
+    const http = createFetchMock([
+      {
+        match: (req) => new URL(req.url).pathname === '/v1/taxa/autocomplete',
+        respond: () => Response.json({ total_results: 0, page: 1, per_page: 1, results: [] }),
+      },
+      {
+        match: (req) => new URL(req.url).pathname === '/v1/search',
+        respond: () => Response.json(coopersHawkSearch),
+      },
+    ]);
+    vi.mocked(getINaturalistService).mockReturnValue(realService());
+    http.install();
+    try {
+      const result = await runToolContract(inaturalistResolveName, {
+        q: 'Coopers hawk',
+        limit: 1,
+      });
+      expect(result.structuredContent).toMatchObject({
+        found: true,
+        totalCount: 2,
+        shown: 1,
+        cap: 1,
+        truncated: true,
+        notice: expect.stringMatching(/narrow q/i),
+      });
+      const text = textOf(result);
+      expect(text).toMatch(/narrow q/i);
+      expect(text.toLowerCase()).not.toContain('page');
+    } finally {
+      http.restore();
+    }
+  });
+
+  it('returns unchanged found: false for typos and nonsense ("spoted lanternfly", "zzqqxx")', async () => {
+    const http = createFetchMock([
+      {
+        match: (req) => new URL(req.url).pathname === '/v1/taxa/autocomplete',
+        respond: () => Response.json({ total_results: 0, page: 1, per_page: 10, results: [] }),
+      },
+      {
+        match: (req) => new URL(req.url).pathname === '/v1/search',
+        respond: () => Response.json({ total_results: 0, page: 1, per_page: 100, results: [] }),
+      },
+    ]);
+    vi.mocked(getINaturalistService).mockReturnValue(realService());
+    http.install();
+    try {
+      for (const q of ['spoted lanternfly', 'zzqqxx']) {
+        const before = http.calls.length;
+        const result = await runToolContract(inaturalistResolveName, { q });
+        expect(http.calls.length - before).toBe(2);
+        expect(result.structuredContent).toEqual({
+          found: false,
+          candidates: [],
+          guidance:
+            'No taxon matched that text. Try fewer words, check the spelling, or try the scientific name; taxon matching uses word starts within a name.',
+          totalCount: 0,
+          shown: 0,
+          cap: 10,
+          truncated: false,
+        });
+      }
+    } finally {
+      http.restore();
+    }
+  });
+
+  it('degrades fallback operational and budget failures to found: false with an availability notice', async () => {
+    const http = createFetchMock([
+      {
+        match: (req) => new URL(req.url).pathname === '/v1/taxa/autocomplete',
+        respond: () => Response.json({ total_results: 0, page: 1, per_page: 10, results: [] }),
+      },
+      {
+        match: (req) => new URL(req.url).pathname === '/v1/search',
+        respond: () => new Response('bad request', { status: 400 }),
+      },
+    ]);
+    vi.mocked(getINaturalistService).mockReturnValue(realService(1000));
+    http.install();
+    try {
+      const httpOutage = await runToolContract(inaturalistResolveName, { q: 'Coopers hawk' });
+      expect(httpOutage.isError).toBeFalsy();
+      expect(httpOutage.structuredContent).toMatchObject({
+        found: false,
+        candidates: [],
+        totalCount: 0,
+        shown: 0,
+        truncated: false,
+        notice: expect.stringMatching(/unavailable/i),
+        guidance:
+          'No taxon matched that text. Try fewer words, check the spelling, or try the scientific name; taxon matching uses word starts within a name.',
+      });
+      expect(textOf(httpOutage)).toMatch(/unavailable/i);
+
+      // Daily budget of 1: autocomplete spends unit 1, fallback hits rate_budget_exhausted and degrades.
+      vi.mocked(getINaturalistService).mockReturnValue(realService(1));
+      const budgetOutage = await runToolContract(inaturalistResolveName, { q: 'Coopers hawk' });
+      expect(budgetOutage.isError).toBeFalsy();
+      expect(budgetOutage.structuredContent).toMatchObject({
+        found: false,
+        candidates: [],
+        notice: expect.stringMatching(/unavailable/i),
+      });
+
+      // Invalid JSON on /v1/search also degrades cleanly rather than failing the primary miss.
+      const badJsonHttp = createFetchMock([
+        {
+          match: (req) => new URL(req.url).pathname === '/v1/taxa/autocomplete',
+          respond: () => Response.json({ total_results: 0, page: 1, per_page: 10, results: [] }),
+        },
+        {
+          match: (req) => new URL(req.url).pathname === '/v1/search',
+          respond: () => new Response('not-json', { status: 200 }),
+        },
+      ]);
+      http.restore();
+      vi.mocked(getINaturalistService).mockReturnValue(realService(1000));
+      badJsonHttp.install();
+      try {
+        const malformed = await runToolContract(inaturalistResolveName, { q: 'Coopers hawk' });
+        expect(malformed.isError).toBeFalsy();
+        expect(malformed.structuredContent).toMatchObject({
+          found: false,
+          candidates: [],
+          notice: expect.stringMatching(/unavailable/i),
+        });
+      } finally {
+        badJsonHttp.restore();
+      }
+    } finally {
+      http.restore();
+    }
+  });
+
+  it('trims padded text queries and composes clamp notice with broader-search fallback notice', async () => {
+    const http = createFetchMock([
+      {
+        match: (req) => {
+          const url = new URL(req.url);
+          return (
+            url.pathname === '/v1/taxa/autocomplete' && url.searchParams.get('q') === 'Coopers hawk'
+          );
+        },
+        respond: () => Response.json({ total_results: 0, page: 1, per_page: 30, results: [] }),
+      },
+      {
+        match: (req) => {
+          const url = new URL(req.url);
+          return (
+            url.pathname === '/v1/search' &&
+            url.searchParams.get('sources') === 'taxa' &&
+            url.searchParams.get('q') === 'Coopers hawk' &&
+            url.searchParams.get('per_page') === '100'
+          );
+        },
+        respond: () => Response.json(coopersHawkSearch),
+      },
+    ]);
+    vi.mocked(getINaturalistService).mockReturnValue(realService());
+    http.install();
+    try {
+      const result = await runToolContract(inaturalistResolveName, {
+        q: ' Coopers hawk ',
+        limit: 35,
+      });
+      expect(http.calls).toHaveLength(2);
+      expect(result.structuredContent).toMatchObject({
+        found: true,
+        cap: 30,
+        shown: 2,
+        totalCount: 2,
+        truncated: false,
+        notice: expect.stringContaining('limit 35 was clamped to 30.'),
+      });
+      expect((result.structuredContent as { notice?: string }).notice).toMatch(/broader/i);
+    } finally {
+      http.restore();
+    }
+  });
+
+  it('propagates caller AbortError (pre-fallback and mid-fallback) and programmer errors untouched', async () => {
+    const controller = new AbortController();
+    const http = createFetchMock([
+      {
+        match: (req) => new URL(req.url).pathname === '/v1/taxa/autocomplete',
+        respond: () => {
+          controller.abort(new DOMException('Caller cancelled', 'AbortError'));
+          return Response.json({ total_results: 0, page: 1, per_page: 10, results: [] });
+        },
+      },
+      {
+        match: (req) => new URL(req.url).pathname === '/v1/search',
+        respond: () => Response.json(coopersHawkSearch),
+      },
+    ]);
+    vi.mocked(getINaturalistService).mockReturnValue(realService());
+    http.install();
+    try {
+      const ctx = createMockContext({
+        errors: inaturalistResolveName.errors,
+        signal: controller.signal,
+      });
+      const parsed = inaturalistResolveName.input.parse({ q: 'Coopers hawk' });
+      await expect(inaturalistResolveName.handler(parsed, ctx)).rejects.toMatchObject({
+        name: 'AbortError',
+      });
+      // Never reached /v1/search because caller aborted before fallback dispatch.
+      expect(http.calls).toHaveLength(1);
+    } finally {
+      http.restore();
+    }
+
+    // Mid-fallback fetch abort also propagates (RequestCancelled / AbortError) untouched.
+    const midController = new AbortController();
+    const midHttp = createFetchMock([
+      {
+        match: (req) => new URL(req.url).pathname === '/v1/taxa/autocomplete',
+        respond: () => Response.json({ total_results: 0, page: 1, per_page: 10, results: [] }),
+      },
+      {
+        match: (req) => new URL(req.url).pathname === '/v1/search',
+        respond: () => {
+          midController.abort(new DOMException('Aborted mid-fallback', 'AbortError'));
+          throw midController.signal.reason;
+        },
+      },
+    ]);
+    vi.mocked(getINaturalistService).mockReturnValue(realService());
+    midHttp.install();
+    try {
+      const ctx = createMockContext({
+        errors: inaturalistResolveName.errors,
+        signal: midController.signal,
+      });
+      const parsed = inaturalistResolveName.input.parse({ q: 'Coopers hawk' });
+      await expect(inaturalistResolveName.handler(parsed, ctx)).rejects.toMatchObject({
+        code: JsonRpcErrorCode.RequestCancelled,
+      });
+      expect(midHttp.calls).toHaveLength(2);
+    } finally {
+      midHttp.restore();
+    }
+
+    // Programmer errors also propagate untouched rather than degrading.
+    const svc = realService();
+    vi.spyOn(svc, 'autocompleteTaxa').mockResolvedValue({ total: 0, candidates: [] });
+    vi.spyOn(svc, 'searchRecords').mockRejectedValue(new TypeError('unexpected bug'));
+    vi.mocked(getINaturalistService).mockReturnValue(svc);
+    const ctx = createMockContext({ errors: inaturalistResolveName.errors });
+    const parsed = inaturalistResolveName.input.parse({ q: 'Coopers hawk' });
+    await expect(inaturalistResolveName.handler(parsed, ctx)).rejects.toThrow(TypeError);
+  });
+
+  it('keeps autocomplete hits, numeric misses, explicit pages, non-alphanumeric q, and other types at 1 request', async () => {
+    const monarchRaw = rawTaxon({
+      id: 48662,
+      name: 'Danaus plexippus',
+      rank: 'species',
+      is_active: true,
+    });
+    const http = createFetchMock([
+      {
+        match: (req) => {
+          const url = new URL(req.url);
+          return (
+            url.pathname === '/v1/taxa/autocomplete' && url.searchParams.get('q') === 'monarch'
+          );
+        },
+        respond: () =>
+          Response.json({ total_results: 1, page: 1, per_page: 10, results: [monarchRaw] }),
+      },
+      {
+        match: (req) => new URL(req.url).origin === 'https://api.inaturalist.org',
+        respond: () => Response.json({ total_results: 0, page: 1, per_page: 10, results: [] }),
+      },
+    ]);
+    vi.mocked(getINaturalistService).mockReturnValue(realService());
+    http.install();
+    try {
+      for (const args of [
+        { q: 'monarch' },
+        { q: '999999999' },
+        { q: 'Coopers hawk', page: 1 },
+        { q: '!!!' },
+        { q: '🦋' },
+        { q: 'Seattle', type: 'place' as const },
+        { q: 'bioblitz', type: 'project' as const },
+        { q: 'kueda', type: 'user' as const },
+        { q: 'Coopers hawk', type: 'any' as const },
+      ]) {
+        const before = http.calls.length;
+        await runToolContract(inaturalistResolveName, args);
+        expect(http.calls.length - before).toBe(1);
+      }
+    } finally {
+      http.restore();
+    }
+  });
+
+  it('updates score description for F4 and passes MCP definition linting with 0 errors and 0 warnings', () => {
+    const candidate = inaturalistResolveName.output.shape.candidates.element;
+    expect(candidate.shape.score.description).toContain('broader taxon fallback');
+    expect(candidate.shape.score.description).not.toContain('cross-kind search only');
+
+    const report = validateDefinitions({ tools: [inaturalistResolveName] });
+    expect(report.errors).toEqual([]);
+    expect(report.warnings).toEqual([]);
+  });
+
+  it('enforces the numeric cap (30) on padded numeric q in strict mode while keeping whitespace-only q on blank_query', async () => {
+    vi.stubEnv('INATURALIST_CLAMP_LIMITS', 'false');
+    vi.resetModules();
+    try {
+      const { inaturalistResolveName: strictTool } = await import(
+        '@/mcp-server/tools/definitions/inaturalist-resolve-name.tool.js'
+      );
+      expect(strictTool.input.safeParse({ q: ' 48662 ', page: 1, limit: 30 }).success).toBe(true);
+      expect(strictTool.input.safeParse({ q: ' 48662 ', page: 1, limit: 31 }).success).toBe(false);
+      // Whitespace-only q still passes Zod so the handler rejects it as blank_query.
+      expect(strictTool.input.safeParse({ q: '   ', limit: 10 }).success).toBe(true);
+    } finally {
+      vi.unstubAllEnvs();
+      vi.resetModules();
+    }
+  });
+
+  it.each([
+    ['valid JSON null', () => Response.json(null)],
+    ['valid JSON non-array results', () => Response.json({ total_results: 1, results: 123 })],
+    [
+      'HTTP 422 echoing Unknown taxon_id',
+      () => Response.json({ error: 'Unknown taxon_id', status: 422 }, { status: 422 }),
+    ],
+  ] as const)(
+    'degrades broader taxon fallback cleanly on %s without throwing',
+    async (_label, respond) => {
+      const http = createFetchMock([
+        {
+          match: (req) => new URL(req.url).pathname === '/v1/taxa/autocomplete',
+          respond: () => Response.json({ total_results: 0, page: 1, per_page: 10, results: [] }),
+        },
+        {
+          match: (req) => new URL(req.url).pathname === '/v1/search',
+          respond,
+        },
+      ]);
+      vi.mocked(getINaturalistService).mockReturnValue(realService());
+      http.install();
+      try {
+        const result = await runToolContract(inaturalistResolveName, { q: 'Coopers hawk' });
+        expect(result.isError).toBeFalsy();
+        expect(result.structuredContent).toMatchObject({
+          found: false,
+          candidates: [],
+          notice: expect.stringContaining('Broader taxon search fallback was unavailable'),
+        });
+        expect(http.calls).toHaveLength(2);
+      } finally {
+        http.restore();
+      }
+    },
+  );
 });

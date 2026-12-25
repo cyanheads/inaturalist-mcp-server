@@ -83,14 +83,40 @@ export const TaxonSummarySchema = z.object({
     .describe('Broad organism group, e.g. "Insecta". Usable as an iconic_taxa filter value.'),
 });
 
+export const IdentificationTaxonSchema = TaxonSummarySchema.extend({
+  is_active: z
+    .boolean()
+    .nullable()
+    .describe(
+      'Whether the proposed taxon is currently active in iNaturalist taxonomy; false on a retired taxon, null when omitted.',
+    ),
+});
+
+export const TaxonChangeSchema = z
+  .object({
+    id: z.number().describe('Taxon change id.'),
+    type: z
+      .string()
+      .nullable()
+      .describe(
+        'Taxon change kind, e.g. "TaxonSwap", "TaxonSplit", "TaxonMerge". Null when omitted.',
+      ),
+  })
+  .describe('Taxonomic change that generated this identification.');
+
 export const IdentificationSchema = z
   .object({
     id: z.number().describe('Identification id.'),
-    taxon: TaxonSummarySchema.nullable().describe('Taxon this identification proposes.'),
+    taxon: IdentificationTaxonSchema.nullable().describe('Taxon this identification proposes.'),
+    taxon_change: TaxonChangeSchema.nullable().describe(
+      'Taxonomic change (such as a TaxonSwap or TaxonSplit) that generated this identification, or null for a user-entered identification.',
+    ),
     by: z.string().nullable().describe('Login of the identifier.'),
     current: z
       .boolean()
-      .describe('True when this is the identifier’s current identification on the record.'),
+      .describe(
+        'True when this is the identifier’s current identification on the record; false when withdrawn or replaced after a taxon change.',
+      ),
     category: z
       .string()
       .nullable()
@@ -244,6 +270,14 @@ export const ObservationSchema = z
     disagreements: z
       .number()
       .describe('How many identifications currently disagree with the community taxon.'),
+    comments_count: z
+      .number()
+      .int()
+      .nonnegative()
+      .nullable()
+      .describe(
+        'Upstream total comment count on the record, including hidden comments; null when omitted. Pass include: ["comments"] to inaturalist_get_observation to read the discussion.',
+      ),
     community_taxon_id: z
       .number()
       .nullable()
@@ -385,6 +419,8 @@ export const SearchObservationSchema = ObservationSchema.omit({
 
 export type ObservationOutput = z.infer<typeof ObservationSchema>;
 type TaxonSummaryOutput = z.infer<typeof TaxonSummarySchema>;
+type IdentificationTaxonOutput = z.infer<typeof IdentificationTaxonSchema>;
+type TaxonChangeOutput = z.infer<typeof TaxonChangeSchema>;
 type PhotoOutput = z.infer<typeof PhotoSchema>;
 
 /**
@@ -441,19 +477,56 @@ export function blockquote(text: string): string[] {
 export const SearchIdentificationSchema = IdentificationSchema.extend({
   current: IdentificationSchema.shape.current
     .nullable()
-    .describe('Whether the proposal is current, or null if unavailable.'),
+    .describe(
+      'Whether the proposal is current (false covers withdrawals and proposals replaced after a taxon change), or null if unavailable.',
+    ),
   from_vision: IdentificationSchema.shape.from_vision
     .nullable()
     .describe('Whether the proposal came from image recognition, or null if unavailable.'),
+  own_observation: z
+    .boolean()
+    .nullable()
+    .describe(
+      'True when the identifier is also the observer of the sighting, false otherwise, or null if unavailable.',
+    ),
   observation: z
     .object({
       id: z.number().describe('Observation ID for inaturalist_get_observation.'),
       taxon: TaxonSummarySchema.nullable().describe('Taxon assigned to the observation.'),
       quality_grade: z.string().nullable().describe('Observation quality grade.'),
+      observed_on: z
+        .string()
+        .nullable()
+        .describe('Observation date, YYYY-MM-DD. Null when not recorded or unavailable.'),
+      observer: z
+        .string()
+        .nullable()
+        .describe('Observer login. Null when not published or unavailable.'),
+      place_guess: z
+        .string()
+        .nullable()
+        .describe(
+          'Locality text written by the observer. Third-party free text; null when absent.',
+        ),
     })
     .nullable()
     .describe('Associated observation, or null if unavailable.'),
 });
+
+function taxonChangeLabel(change: TaxonChangeOutput | null): string {
+  if (!change) return 'none';
+  return `${inlineText(change.type ?? 'type not recorded')} #${change.id}`;
+}
+
+function identificationTaxonLine(taxon: IdentificationTaxonOutput): string {
+  const status =
+    taxon.is_active === false
+      ? 'inactive taxon (is_active: false)'
+      : taxon.is_active === true
+        ? 'is_active: true'
+        : 'is_active: not recorded';
+  return `${taxonLine(taxon, 'name unavailable')} · ${status}`;
+}
 
 /** Render the proposal and quote its complete note independently of the assigned taxon. */
 export function renderIdentification(
@@ -461,12 +534,16 @@ export function renderIdentification(
 ): string[] {
   const lines: string[] = [];
   const taxon = identification.taxon
-    ? taxonLine(identification.taxon)
+    ? identificationTaxonLine(identification.taxon)
     : 'no taxon on this identification';
   const flags = [
     inlineText(identification.category ?? 'category not recorded'),
     `disagreement: ${identification.disagreement ?? 'not recorded'}`,
     `from image classifier: ${identification.from_vision ?? 'not recorded'}`,
+    `taxon_change: ${taxonChangeLabel(identification.taxon_change)}`,
+    ...('own_observation' in identification
+      ? [`own_observation: ${identification.own_observation ?? 'not recorded'}`]
+      : []),
     `current: ${identification.current ?? 'not recorded'}`,
     ...(identification.hidden === undefined ? [] : [`hidden: ${identification.hidden}`]),
     `id ${identification.id}`,
@@ -482,20 +559,28 @@ export function renderIdentification(
 }
 
 /** Render every field of a projected taxon summary. */
-export function taxonLine(taxon: TaxonSummaryOutput): string {
+export function taxonLine(taxon: TaxonSummaryOutput, missingName = 'name not recorded'): string {
   const common = inlineText(taxon.common_name ?? 'no common name');
-  const scientific = inlineText(taxon.name ?? 'name not recorded');
+  const scientific = inlineText(taxon.name ?? missingName);
   const rank = inlineText(taxon.rank ?? 'rank not recorded');
   const iconic = inlineText(taxon.iconic_taxon_name ?? 'no iconic group');
   return `${common} (${scientific}) · taxon_id ${taxon.id} · ${rank} · ${iconic}`;
 }
 
 export function renderPhoto(photo: PhotoOutput, label: string): string[] {
-  const url = photo.medium_url ?? photo.square_url;
-  const link = url === null ? 'no image URL published' : urlText(url);
+  const links: string[] = [];
+  if (photo.medium_url !== undefined) {
+    links.push(urlText(photo.medium_url, 'medium'));
+    links.push(
+      photo.square_url === null ? 'square_url not published' : urlText(photo.square_url, 'square'),
+    );
+  } else if (photo.square_url !== null) {
+    links.push(urlText(photo.square_url, 'square'));
+  } else {
+    links.push('no image URL published');
+  }
   const lines = [
-    `**${label}:** ${link}`,
-    `square_url ${photo.square_url === null ? 'not published' : urlText(photo.square_url)} · ${licenceLabel(photo.license_code)} · ${photo.open ? 'open licence' : 'licence not open'}`,
+    `**${label}:** ${links.join(' · ')} · ${licenceLabel(photo.license_code)} · ${photo.open ? 'open licence' : 'licence not open'}`,
   ];
   if (photo.attribution) lines.push(...blockquote(photo.attribution));
   else lines.push('_No attribution string published._');
@@ -597,6 +682,7 @@ export function renderObservation(observation: ObservationOutput, arrayOffset = 
   lines.push(
     `**Identifications:** ${observation.identifications_count} agreeing or disagreeing with the community taxon (${observation.agreements} agree · ${observation.disagreements} disagree) — upstream’s tally, not the thread size · community_taxon_id ${observation.community_taxon_id ?? 'none yet'}`,
   );
+  lines.push(`**Comments:** ${observation.comments_count ?? 'not published'}`);
   lines.push(
     `**Observer:** ${inlineText(observation.observer ?? 'login not published')} · ${observation.photo_count} photos · ${observation.sound_count} sounds`,
   );
@@ -669,7 +755,7 @@ export function renderObservation(observation: ObservationOutput, arrayOffset = 
     if (observation.sounds.length === 0) lines.push('_none_');
     for (const sound of observation.sounds) {
       lines.push(
-        `- ${sound.url === null ? 'no audio URL published' : urlText(sound.url)} — ${licenceLabel(sound.license_code)}`,
+        `- ${sound.url === null ? 'no audio URL published' : urlText(sound.url, 'audio')} — ${licenceLabel(sound.license_code)}`,
       );
       if (sound.attribution) lines.push(...blockquote(sound.attribution));
     }

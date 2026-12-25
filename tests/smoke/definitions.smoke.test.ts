@@ -144,6 +144,7 @@ describe('definition smoke test', () => {
       identifications_count: 0,
       agreements: 0,
       disagreements: 0,
+      comments_count: 0,
       community_taxon_id: null,
       identifications: [],
       identifications_total: 0,

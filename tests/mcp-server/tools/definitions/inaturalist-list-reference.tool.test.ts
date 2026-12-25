@@ -6,6 +6,7 @@
  */
 
 import { JsonRpcErrorCode, McpError } from '@cyanheads/mcp-ts-core/errors';
+import { validateDefinitions } from '@cyanheads/mcp-ts-core/linter';
 import {
   createFetchMock,
   createMockContext,
@@ -168,6 +169,26 @@ describe('controlled_terms (live) topic', () => {
     const text = block && 'text' in block ? block.text : '';
     expect(text).toContain('### Observed usage');
     expect(text).toContain('336576 observations');
+    expect(text).toMatch(/worldwide.*quality grade.*wild.*captive/i);
+  });
+
+  it('discloses worldwide all-grade wild-and-captive scope in descriptions and passes lint', () => {
+    expect(inaturalistListReference.description).toMatch(
+      /worldwide.*quality grade.*wild.*captive/i,
+    );
+    expect(inaturalistListReference.input.shape.taxon_id.description).toMatch(
+      /worldwide.*quality grade.*wild.*captive/i,
+    );
+    expect(inaturalistListReference.output.shape.observed_usage.description).toMatch(
+      /worldwide.*quality grade.*wild.*captive/i,
+    );
+    const observedItemShape =
+      inaturalistListReference.output.shape.observed_usage.unwrap().element.shape;
+    expect(observedItemShape.count.description).toMatch(/worldwide.*quality grade.*wild.*captive/i);
+    const report = validateDefinitions({ tools: [inaturalistListReference] });
+    expect(report.errors).toEqual([]);
+    expect(report.warnings).toEqual([]);
+    expect(report.passed).toBe(true);
   });
 
   it('carries the attribute and value ids on each observed_usage row, on both surfaces', async () => {

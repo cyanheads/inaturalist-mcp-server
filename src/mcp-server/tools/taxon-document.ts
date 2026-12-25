@@ -163,6 +163,17 @@ export type PartialTaxonDocument = {
 };
 
 /**
+ * Input accepted by `renderTaxonDocument`: a partial taxon document plus the
+ * tool-only children paging metadata `inaturalist_get_taxon` attaches whenever
+ * `children` is returned. `TaxonDocumentSchema` itself stays unpaged so the
+ * `inaturalist://taxa/{taxon_id}` resource contract does not change.
+ */
+export type TaxonDocumentRenderInput = PartialTaxonDocument & {
+  children_total?: number | undefined;
+  next_children_offset?: number | null | undefined;
+};
+
+/**
  * Sections an agent may name in a `sections` re-call. `summary` is virtual — it
  * covers the flat scalars at the document root rather than a nested key.
  */
@@ -271,7 +282,7 @@ function scalarLine(doc: PartialTaxonDocument, id: number): string {
  * carries only the sections that were asked for, and the outline arm carries
  * none of them.
  */
-export function renderTaxonDocument(doc: PartialTaxonDocument): string[] {
+export function renderTaxonDocument(doc: TaxonDocumentRenderInput): string[] {
   const lines: string[] = [];
 
   if (doc.id !== undefined) {
@@ -294,7 +305,22 @@ export function renderTaxonDocument(doc: PartialTaxonDocument): string[] {
 
   if (doc.children) {
     lines.push('### Children');
-    if (doc.children.length === 0) lines.push('_No child taxa published._');
+    const pagingParts: string[] = [];
+    if (doc.children_total !== undefined) pagingParts.push(`children_total ${doc.children_total}`);
+    if (doc.children_total !== undefined || doc.next_children_offset !== undefined) {
+      pagingParts.push(`shown ${doc.children.length}`);
+    }
+    if (doc.next_children_offset !== undefined) {
+      pagingParts.push(`next_children_offset ${doc.next_children_offset ?? 'null'}`);
+    }
+    if (pagingParts.length > 0) lines.push(pagingParts.join(' · '));
+    if (doc.children.length === 0) {
+      lines.push(
+        doc.children_total !== undefined && doc.children_total > 0
+          ? `_No children in this slice (children_offset is past the end of ${doc.children_total} published ${doc.children_total === 1 ? 'child taxon' : 'child taxa'})._`
+          : '_No child taxa published._',
+      );
+    }
     for (const child of doc.children) {
       lines.push(
         `- **${inlineText(child.common_name ?? 'no common name')}** (${inlineText(child.name ?? 'name not recorded')}) — ${inlineText(child.rank ?? 'rank not recorded')} · taxon_id ${child.id} · ${child.observations_count ?? 'observation count not published'} observations`,
@@ -319,7 +345,9 @@ export function renderTaxonDocument(doc: PartialTaxonDocument): string[] {
     for (const [index, photo] of doc.photos.entries()) {
       lines.push(...renderPhoto(photo, `Photo ${index + 1}`));
       lines.push(
-        `large_url ${photo.large_url === undefined ? 'not published' : urlText(photo.large_url)}`,
+        photo.large_url === undefined
+          ? 'large_url not published'
+          : urlText(photo.large_url, 'large'),
       );
     }
   }

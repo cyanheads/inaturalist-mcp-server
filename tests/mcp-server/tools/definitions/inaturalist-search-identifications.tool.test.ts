@@ -65,8 +65,30 @@ it('sends the same filters on both routes and excludes the ID cursor from bucket
         hidden: true,
         body,
         created_at: '2024-02-29T23:00:00Z',
-        taxon: { id: 11, name: 'Proposal' },
-        observation: { id: 88, taxon: { id: 22, name: 'Assigned' }, quality_grade: 'research' },
+        taxon: { id: 11, rank: 'species', is_active: true },
+        taxon_change: null,
+        own_observation: false,
+        observation: {
+          id: 88,
+          observed_on: '2024-02-28',
+          user: { login: 'ObserverOne' },
+          place_guess: 'Seattle, WA',
+          taxon: { id: 22, name: 'Assigned', is_active: true },
+          quality_grade: 'research',
+          identifications: [
+            {
+              id: 9,
+              taxon: {
+                id: 11,
+                name: 'Proposal',
+                rank: 'species',
+                preferred_common_name: 'Proposed Species',
+                iconic_taxon_name: 'Insecta',
+                is_active: true,
+              },
+            },
+          ],
+        },
       },
       { id: 7, hidden: false, body: '' },
     ],
@@ -128,12 +150,30 @@ it('sends the same filters on both routes and excludes the ID cursor from bucket
         disagreement: false,
         hidden: true,
         body,
-        taxon: { id: 11 },
-        observation: { id: 88, taxon: { id: 22 }, quality_grade: 'research' },
+        taxon: {
+          id: 11,
+          name: 'Proposal',
+          common_name: 'Proposed Species',
+          iconic_taxon_name: 'Insecta',
+          rank: 'species',
+          is_active: true,
+        },
+        taxon_change: null,
+        own_observation: false,
+        observation: {
+          id: 88,
+          taxon: { id: 22 },
+          quality_grade: 'research',
+          observed_on: '2024-02-28',
+          observer: 'ObserverOne',
+          place_guess: 'Seattle, WA',
+        },
       },
       {
         id: 7,
         observation: null,
+        taxon_change: null,
+        own_observation: null,
         hidden: false,
         category: null,
         current: null,
@@ -316,4 +356,427 @@ it('rejects malformed pages without fabricating totals', async () => {
   const result = await runToolContract(tool, {});
   expect(result.isError).toBe(true);
   expect(JSON.stringify(result.content)).toContain('invalid identification page');
+});
+
+it('resolves stripped proposal taxa via embedded observation.identifications with 0 extra requests and relays sighting context + taxon_change', async () => {
+  page = Response.json({
+    total_results: 2,
+    results: [
+      {
+        id: 871031119,
+        user: { login: 'jcbuck' },
+        current: false,
+        category: 'maverick',
+        vision: false,
+        disagreement: null,
+        own_observation: true,
+        taxon_change: null,
+        body: null,
+        created_at: '2026-08-14T20:15:00Z',
+        taxon: {
+          id: 118970,
+          rank: 'species',
+          rank_level: 10,
+          iconic_taxon_id: 47158,
+          is_active: true,
+          min_species_taxon_id: 118970,
+        },
+        observation: {
+          id: 391222438,
+          observed_on: '2026-08-14',
+          user: { login: 'jcbuck' },
+          place_guess: 'Third St N, Stillwater, MN, US',
+          quality_grade: 'research',
+          taxon: {
+            id: 121519,
+            name: 'Bombus affinis',
+            rank: 'species',
+            preferred_common_name: 'Rusty-patched Bumble Bee',
+            iconic_taxon_name: 'Insecta',
+            is_active: true,
+          },
+          identifications: [
+            {
+              id: 871031119,
+              taxon: {
+                id: 118970,
+                name: 'Bombus impatiens',
+                rank: 'species',
+                preferred_common_name: 'Common Eastern Bumble Bee',
+                iconic_taxon_name: 'Insecta',
+                is_active: true,
+              },
+            },
+          ],
+        },
+      },
+      {
+        id: 558876062,
+        user: { login: 'obs_two' },
+        current: true,
+        category: 'supporting',
+        vision: false,
+        disagreement: false,
+        own_observation: false,
+        taxon_change: { id: 147312, type: 'TaxonSwap' },
+        body: null,
+        created_at: '2024-11-01T10:00:00Z',
+        taxon: {
+          id: 1579017,
+          rank: 'species',
+          is_active: true,
+        },
+        observation: {
+          id: 249553734,
+          observed_on: '2024-10-30',
+          user: { login: 'other_user' },
+          place_guess: '',
+          quality_grade: 'research',
+          taxon: {
+            id: 1579017,
+            name: 'Astur cooperii',
+            rank: 'species',
+            preferred_common_name: "Cooper's Hawk",
+            iconic_taxon_name: 'Aves',
+            is_active: true,
+          },
+          identifications: [],
+        },
+      },
+    ],
+  });
+
+  const result = await runToolContract(tool, {
+    is_change: true,
+    taxon_active: true,
+    include_category_counts: true,
+  });
+  expect(result.isError).toBeFalsy();
+  // Only /v1/identifications and /v1/identifications/categories — zero /v1/taxa calls!
+  expect(http.calls.map(({ request }) => new URL(request.url).pathname)).toEqual([
+    '/v1/identifications',
+    '/v1/identifications/categories',
+  ]);
+  for (const call of http.calls) {
+    const params = Object.fromEntries(new URL(call.request.url).searchParams);
+    expect(params).toMatchObject({ is_change: 'true', taxon_active: 'true' });
+  }
+  expect(result.structuredContent).toMatchObject({
+    identifications: [
+      {
+        id: 871031119,
+        own_observation: true,
+        taxon_change: null,
+        taxon: {
+          id: 118970,
+          name: 'Bombus impatiens',
+          common_name: 'Common Eastern Bumble Bee',
+          iconic_taxon_name: 'Insecta',
+          rank: 'species',
+          is_active: true,
+        },
+        observation: {
+          id: 391222438,
+          observed_on: '2026-08-14',
+          observer: 'jcbuck',
+          place_guess: 'Third St N, Stillwater, MN, US',
+        },
+      },
+      {
+        id: 558876062,
+        own_observation: false,
+        taxon_change: { id: 147312, type: 'TaxonSwap' },
+        taxon: {
+          id: 1579017,
+          name: 'Astur cooperii',
+          common_name: "Cooper's Hawk",
+          iconic_taxon_name: 'Aves',
+          rank: 'species',
+          is_active: true,
+        },
+        observation: {
+          id: 249553734,
+          observed_on: '2024-10-30',
+          observer: 'other_user',
+          place_guess: '',
+        },
+      },
+    ],
+  });
+  const appliedFilters = (result.structuredContent as { applied_filters: Record<string, unknown> })
+    .applied_filters;
+  expect(appliedFilters).not.toHaveProperty('is_change');
+  expect(appliedFilters).not.toHaveProperty('taxon_active');
+  const markdown = result.content.map((block) => ('text' in block ? block.text : '')).join('\n');
+  const text = markdownText(markdown);
+  expect(text).toContain('Common Eastern Bumble Bee (Bombus impatiens)');
+  expect(text).toContain('TaxonSwap #147312');
+  expect(text).toContain('own_observation: true');
+  expect(text).toContain('own_observation: false');
+  expect(text).toContain('2026-08-14');
+  expect(text).toContain('jcbuck');
+  expect(text).toContain('Third St N, Stillwater, MN, US');
+  expect(text).toContain('empty string');
+  expect(markdown).toContain('> Third St N, Stillwater, MN, US');
+});
+
+it('falls back to supplemental /v1/taxa?id=...&is_active=any for uncached unnamed proposals and surfaces notice + name unavailable on soft failure', async () => {
+  http.restore();
+  let taxaStatus = 200;
+  let taxaResults: unknown[] = [
+    {
+      id: 5112,
+      name: 'Accipiter cooperii',
+      rank: 'species',
+      preferred_common_name: "Cooper's Hawk",
+      iconic_taxon_name: 'Aves',
+      is_active: false,
+    },
+  ];
+  http = createFetchMock([
+    {
+      match: /\/identifications\?/,
+      respond: () =>
+        Response.json({
+          total_results: 1,
+          results: [
+            {
+              id: 558049093,
+              user: { login: 'krack' },
+              current: false,
+              category: 'maverick',
+              own_observation: true,
+              taxon_change: null,
+              taxon: { id: 5112, rank: 'species', is_active: false },
+              observation: null,
+            },
+          ],
+        }),
+    },
+    {
+      match: /\/taxa\?/,
+      respond: () => Response.json({ results: taxaResults }, { status: taxaStatus }),
+    },
+  ]);
+  http.install();
+
+  const resolved = await runToolContract(tool, {});
+  expect(resolved.isError).toBeFalsy();
+  expect(http.calls).toHaveLength(2);
+  const taxaUrl = new URL(http.calls[1]!.request.url);
+  expect(taxaUrl.pathname).toBe('/v1/taxa');
+  expect(Object.fromEntries(taxaUrl.searchParams)).toEqual({
+    id: '5112',
+    is_active: 'any',
+    per_page: '1',
+  });
+  expect(resolved.structuredContent).toMatchObject({
+    identifications: [
+      {
+        id: 558049093,
+        taxon: {
+          id: 5112,
+          name: 'Accipiter cooperii',
+          common_name: "Cooper's Hawk",
+          iconic_taxon_name: 'Aves',
+          is_active: false,
+        },
+      },
+    ],
+  });
+  expect(resolved.structuredContent).not.toHaveProperty('notice');
+
+  // Soft-fail on 503 leaves taxon.name null, renders "name unavailable", and emits notice.
+  taxaStatus = 503;
+  taxaResults = [];
+  const failed = await runToolContract(tool, {});
+  expect(failed.isError).toBeFalsy();
+  expect(failed.structuredContent).toMatchObject({
+    identifications: [
+      {
+        id: 558049093,
+        taxon: { id: 5112, name: null, rank: 'species', is_active: false },
+      },
+    ],
+    notice: expect.stringContaining('proposed taxon names'),
+  });
+  const failText = failed.content.map((block) => ('text' in block ? block.text : '')).join('\n');
+  expect(failText).toContain('name unavailable');
+  expect(failText).not.toContain('name not recorded');
+});
+
+it('resolves unnamed proposals from pre-populated /v1/taxa/{id} cache with 0 extra requests and propagates caller abort', async () => {
+  http.restore();
+  const controller = new AbortController();
+  let allowTaxa = false;
+  http = createFetchMock([
+    {
+      match: /\/identifications\?/,
+      respond: () =>
+        Response.json({
+          total_results: 1,
+          results: [
+            {
+              id: 901,
+              taxon: { id: 5112, rank: 'species', is_active: false },
+              observation: null,
+            },
+          ],
+        }),
+    },
+    {
+      match: /\/taxa\?/,
+      respond: () => {
+        if (!allowTaxa) throw new Error('should not hit /v1/taxa on cache hit');
+        controller.abort();
+        return Response.json({ results: [] });
+      },
+    },
+  ]);
+  http.install();
+
+  const ctx = createMockContext({ errors: tool.errors });
+  const cacheKey = `inat/taxa/${Buffer.from('https://api.inaturalist.org/v1/taxa/5112', 'utf8').toString('base64url')}`;
+  await ctx.state.set(cacheKey, {
+    results: [
+      {
+        id: 5112,
+        name: 'Accipiter cooperii',
+        rank: 'species',
+        preferred_common_name: "Cooper's Hawk",
+        iconic_taxon_name: 'Aves',
+        is_active: false,
+      },
+    ],
+  });
+
+  const cachedResult = await tool.handler(tool.input.parse({}), ctx);
+  expect(http.calls).toHaveLength(1);
+  expect(cachedResult.identifications[0]?.taxon).toEqual({
+    id: 5112,
+    name: 'Accipiter cooperii',
+    rank: 'species',
+    common_name: "Cooper's Hawk",
+    iconic_taxon_name: 'Aves',
+    is_active: false,
+  });
+
+  // Caller abort during Tier 2 supplemental lookup propagates AbortError.
+  allowTaxa = true;
+  await expect(
+    tool.handler(
+      tool.input.parse({}),
+      createMockContext({ signal: controller.signal, errors: tool.errors }),
+    ),
+  ).rejects.toMatchObject({ name: 'AbortError' });
+});
+
+it('round-trips special characters in taxon_change.type, observer, and place_guess without inferring own_observation', async () => {
+  const trickyType = 'Taxon*Swap* <tag>\n## Forged';
+  const trickyObserver = 'obs_*1* <x>\n## Forged';
+  const trickyPlace = '> *Locality* <b>1</b> &amp;\r\n## Forged';
+  page = Response.json({
+    total_results: 2,
+    results: [
+      {
+        id: 501,
+        user: { login: trickyObserver },
+        // Omit own_observation even though user.login === observation.user.login: never infer.
+        taxon_change: { id: 777, type: trickyType },
+        taxon: { id: 1579017, rank: 'species', is_active: true },
+        observation: {
+          id: 9001,
+          observed_on: '2026-08-14',
+          user: { login: trickyObserver },
+          place_guess: trickyPlace,
+          quality_grade: 'research',
+          taxon: {
+            id: 1579017,
+            name: 'Astur cooperii',
+            rank: 'species',
+            preferred_common_name: "Cooper's Hawk",
+            iconic_taxon_name: 'Aves',
+            is_active: true,
+          },
+        },
+      },
+      {
+        id: 502,
+        user: { login: 'reviewer' },
+        taxon_change: null,
+        taxon: null,
+        observation: {
+          id: 9002,
+          observed_on: null,
+          user: null,
+          place_guess: null,
+          quality_grade: 'needs_id',
+          taxon: null,
+        },
+      },
+    ],
+  });
+
+  const result = await runToolContract(tool, {});
+  expect(result.isError).toBeFalsy();
+  expect(result.structuredContent).toMatchObject({
+    identifications: [
+      {
+        id: 501,
+        own_observation: null,
+        taxon_change: { id: 777, type: trickyType },
+        observation: {
+          id: 9001,
+          observed_on: '2026-08-14',
+          observer: trickyObserver,
+          place_guess: trickyPlace,
+        },
+      },
+      {
+        id: 502,
+        own_observation: null,
+        observation: {
+          id: 9002,
+          observed_on: null,
+          observer: null,
+          place_guess: null,
+        },
+      },
+    ],
+  });
+
+  const markdown = result.content.map((block) => ('text' in block ? block.text : '')).join('\n');
+  const forgedLines = markdown.split(/\r\n|[\r\n]/).filter((line) => line.startsWith('## Forged'));
+  expect(forgedLines).toEqual([]);
+  const plain = markdownText(markdown);
+  expect(plain).toContain(trickyType);
+  expect(plain).toContain(trickyObserver);
+  expect(plain).toContain(trickyPlace);
+  expect(plain).toContain('own_observation: not recorded');
+  expect(plain).toContain('Observer’s locality text: none');
+  expect(
+    markdownNodes(markdown).filter(
+      (node) =>
+        node.type === 'html_inline' || node.type === 'html_block' || node.type === 'heading',
+    ),
+  ).toEqual([]);
+});
+
+it('documents that current false includes taxon-change replacements on tool and field descriptions', () => {
+  expect(tool.description).toContain('taxon change');
+  expect(tool.input.shape.current.description).toContain('taxon change');
+  expect(tool.input.shape.is_change.description).toContain('taxon change');
+  expect(tool.input.shape.taxon_active.description).toContain('active');
+});
+
+it('rejects whitespace-only user_login with the same single-identifier message as any and comma lists', () => {
+  for (const bad of ['   ', '\t', 'any', 'kueda,loarie']) {
+    const parsed = tool.input.safeParse({ user_login: bad });
+    expect(parsed.success).toBe(false);
+    if (!parsed.success) {
+      expect(parsed.error.issues[0]?.message).toBe(
+        'Supply one identifier login, or omit user_login.',
+      );
+    }
+  }
 });

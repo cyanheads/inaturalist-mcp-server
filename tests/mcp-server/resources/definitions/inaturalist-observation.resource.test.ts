@@ -197,6 +197,21 @@ describe('thread cap and detail fields on a real read', () => {
     });
   });
 
+  it('relays comments_count verbatim (0, positive integer, or null when omitted) through the resource', async () => {
+    const zero = await read(rawObservation({ id: 401617560, comments_count: 0, comments: [] }));
+    expect(zero.comments_count).toBe(0);
+    expect(inaturalistObservationResource.output?.parse(zero).comments_count).toBe(0);
+
+    const many = await read(rawObservation({ id: 5890862, comments_count: 1400 }));
+    expect(many.comments_count).toBe(1400);
+    expect(inaturalistObservationResource.output?.parse(many).comments_count).toBe(1400);
+
+    const { comments_count: _omitted, ...withoutKey } = rawObservation({ id: 7 });
+    const missing = await read(withoutKey);
+    expect(missing.comments_count).toBeNull();
+    expect(inaturalistObservationResource.output?.parse(missing).comments_count).toBeNull();
+  });
+
   it('cuts a thread past 40 to its first 40 entries and reports the upstream total', async () => {
     const result = await read(withThread(1113));
 
@@ -369,6 +384,63 @@ describe('thread cap and detail fields on a real read', () => {
     );
     expect(result.observation_fields_total).toBe(906);
     expect(result.observation_fields_shown).toBe(40);
+    expect(inaturalistObservationResource.output?.parse(result)).toEqual(result);
+  });
+
+  it('relays taxon_change and proposed taxon.is_active through the observation resource without altering observation taxon', async () => {
+    const retired = {
+      id: 5112,
+      name: 'Accipiter cooperii',
+      rank: 'species',
+      preferred_common_name: "Cooper's Hawk",
+      iconic_taxon_name: 'Aves',
+      is_active: false,
+    };
+    const active = {
+      id: 1579017,
+      name: 'Astur cooperii',
+      rank: 'species',
+      preferred_common_name: "Cooper's Hawk",
+      iconic_taxon_name: 'Aves',
+      is_active: true,
+    };
+    const result = await read(
+      rawObservation({
+        id: 249553734,
+        taxon: active,
+        identifications: [
+          rawIdentification({
+            id: 558049093,
+            current: false,
+            taxon: retired,
+            taxon_change: null,
+          }),
+          rawIdentification({
+            id: 558876055,
+            current: true,
+            taxon: active,
+            taxon_change: { id: 147312, type: 'TaxonSwap' },
+          }),
+        ],
+      }),
+    );
+
+    expect(result.taxon).not.toHaveProperty('is_active');
+    expect(result.identifications).toMatchObject([
+      {
+        id: 558049093,
+        taxon_change: null,
+        taxon: { id: 5112, is_active: false },
+      },
+      {
+        id: 558876055,
+        taxon_change: { id: 147312, type: 'TaxonSwap' },
+        taxon: { id: 1579017, is_active: true },
+      },
+    ]);
+    for (const ident of result.identifications ?? []) {
+      expect(ident).not.toHaveProperty('own_observation');
+    }
     expect(inaturalistObservationResource.output?.parse(result)).toEqual(result);
   });
 });

@@ -263,8 +263,11 @@ describe('search filters on the wire', () => {
         expect(blank.isError).toBeFalsy();
         expect(blank.structuredContent).toEqual(omitted.structuredContent);
         expect(blank.content).toEqual(omitted.content);
-        expect(http.calls).toHaveLength(2);
-        expect(http.calls.at(-1)!.request.url).toBe(http.calls[0]!.request.url);
+        const perCall = definition === inaturalistResolveName ? 2 : 1;
+        expect(http.calls).toHaveLength(perCall * 2);
+        const omittedUrls = http.calls.slice(0, perCall).map((call) => call.request.url);
+        const blankUrls = http.calls.slice(perCall).map((call) => call.request.url);
+        expect(blankUrls).toEqual(omittedUrls);
       } finally {
         http.restore();
       }

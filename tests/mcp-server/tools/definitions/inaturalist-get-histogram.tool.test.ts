@@ -26,6 +26,7 @@ import {
   createFakeService,
   resetFakeService,
 } from '../../../helpers/fake-inaturalist-service.js';
+import { markdownNodes, markdownText } from '../../../helpers/rendering-commonmark.js';
 
 vi.mock('@/services/inaturalist/inaturalist-service.js', async (importOriginal) => {
   const actual =
@@ -2057,5 +2058,556 @@ describe('issue #82 & fold-in — histogram annotation membership notices and te
     });
     expect(failed.isError).toBe(true);
     expect(fake.getControlledTermsSupplemental).not.toHaveBeenCalled();
+  });
+});
+
+describe('issue #106 — by_annotation monthly annotation curves', () => {
+  const ohioMonarchRaw = {
+    total_results: 2,
+    page: 1,
+    per_page: 2,
+    results: [
+      {
+        count: 12_489,
+        month_of_year: {
+          '1': 2,
+          '2': 0,
+          '3': 0,
+          '4': 12,
+          '5': 174,
+          '6': 547,
+          '7': 2838,
+          '8': 4315,
+          '9': 3560,
+          '10': 952,
+          '11': 84,
+          '12': 5,
+        },
+        controlled_attribute: { id: 1, label: 'Life Stage' },
+        controlled_value: { id: 2, label: 'Adult' },
+      },
+      {
+        count: 5_762,
+        month_of_year: {
+          '1': 0,
+          '2': 0,
+          '3': 0,
+          '4': 6,
+          '5': 70,
+          '6': 445,
+          '7': 1537,
+          '8': 2345,
+          '9': 1293,
+          '10': 65,
+          '11': 1,
+          '12': 0,
+        },
+        controlled_attribute: { id: 1, label: 'Life Stage' },
+        controlled_value: { id: 6, label: 'Larva' },
+      },
+    ],
+  };
+
+  it('leaves omitted and false by_annotation unchanged (1 request, no annotation_series)', async () => {
+    const http = createFetchMock([
+      {
+        match: (req) => new URL(req.url).pathname === '/v1/observations/histogram',
+        respond: () => Response.json({ results: { month_of_year: { '1': 0, '8': 10 } } }),
+      },
+      {
+        match: 'https://api.inaturalist.org/v1/taxa/48662',
+        respond: () =>
+          Response.json({
+            results: [{ id: 48662, name: 'Danaus plexippus', is_active: true }],
+          }),
+      },
+    ]);
+    vi.mocked(getINaturalistService).mockReturnValue(
+      new INaturalistService({
+        userAgent: 'inaturalist-mcp-server/test (+https://example.test)',
+        minRequestIntervalMs: 0,
+        maxConcurrentRequests: 4,
+        dailyRequestBudget: 1000,
+      }),
+    );
+    http.install();
+    try {
+      for (const extra of [{}, { by_annotation: false }]) {
+        const result = await runToolContract(inaturalistGetHistogram, {
+          taxon_id: 48662,
+          place_id: 31,
+          ...extra,
+        });
+        expect(result.isError).toBeFalsy();
+        expect(result.structuredContent).not.toHaveProperty('annotation_series');
+        expect(JSON.stringify(result.content)).not.toContain('Annotation series');
+      }
+      expect(
+        http.calls.filter(
+          (call) => new URL(call.request.url).pathname === '/v1/observations/popular_field_values',
+        ),
+      ).toHaveLength(0);
+    } finally {
+      http.restore();
+    }
+  });
+
+  it.each([
+    { interval: 'week_of_year', date_field: 'observed' },
+    { interval: 'year', date_field: 'observed' },
+    { interval: 'month', date_field: 'observed' },
+    { interval: 'week', date_field: 'observed' },
+    { interval: 'day', date_field: 'observed' },
+    { interval: 'hour', date_field: 'observed' },
+    { interval: 'month_of_year', date_field: 'created' },
+    { interval: 'day', date_field: 'created' },
+  ] as const)(
+    'rejects by_annotation: true pre-I/O for %j naming both required settings',
+    async (args) => {
+      const result = await runToolContract(inaturalistGetHistogram, {
+        ...args,
+        by_annotation: true,
+      });
+      expect(result.isError).toBe(true);
+      expect(result.structuredContent).toMatchObject({
+        error: {
+          code: JsonRpcErrorCode.ValidationError,
+          message: expect.stringMatching(/month_of_year.*observed/),
+          data: {
+            reason: 'by_annotation_not_applicable',
+            recovery: { hint: expect.stringMatching(/month_of_year.*observed/) },
+          },
+        },
+      });
+      const text = JSON.stringify(result.content);
+      expect(text).toContain('month_of_year');
+      expect(text).toContain('observed');
+      expect(fake.getHistogram).not.toHaveBeenCalled();
+      expect(fake.getAnnotationSeries).not.toHaveBeenCalled();
+    },
+  );
+
+  it('fetches both endpoints with matching cohort filters (without interval/date_field on popular_field_values) and renders all fields on both surfaces', async () => {
+    const http = createFetchMock([
+      {
+        match: (req) => new URL(req.url).pathname === '/v1/observations/histogram',
+        respond: () =>
+          Response.json({
+            results: {
+              month_of_year: {
+                '1': 2,
+                '2': 0,
+                '3': 0,
+                '4': 18,
+                '5': 244,
+                '6': 992,
+                '7': 4375,
+                '8': 6660,
+                '9': 4853,
+                '10': 1017,
+                '11': 85,
+                '12': 5,
+              },
+            },
+          }),
+      },
+      {
+        match: (req) => new URL(req.url).pathname === '/v1/observations/popular_field_values',
+        respond: () => Response.json(ohioMonarchRaw),
+      },
+      {
+        match: 'https://api.inaturalist.org/v1/taxa/48662',
+        respond: () =>
+          Response.json({
+            results: [{ id: 48662, name: 'Danaus plexippus', is_active: true }],
+          }),
+      },
+    ]);
+    vi.mocked(getINaturalistService).mockReturnValue(
+      new INaturalistService({
+        userAgent: 'inaturalist-mcp-server/test (+https://example.test)',
+        minRequestIntervalMs: 0,
+        maxConcurrentRequests: 4,
+        dailyRequestBudget: 1000,
+      }),
+    );
+    http.install();
+    try {
+      const result = await runToolContract(inaturalistGetHistogram, {
+        taxon_id: 48662,
+        place_id: 31,
+        interval: '',
+        date_field: '',
+        d1: '2020-01-01',
+        d2: '2025-12-31',
+        created_d1: '2020-01-01',
+        created_d2: '2026-01-01',
+        user_login: 'kueda',
+        project_id: 227779,
+        iconic_taxa: ['Insecta'],
+        by_annotation: true,
+      });
+
+      expect(result.isError).toBeFalsy();
+      const histCall = http.calls.find(
+        (c) => new URL(c.request.url).pathname === '/v1/observations/histogram',
+      );
+      const pfvCall = http.calls.find(
+        (c) => new URL(c.request.url).pathname === '/v1/observations/popular_field_values',
+      );
+      expect(histCall).toBeDefined();
+      expect(pfvCall).toBeDefined();
+
+      const pfvParams = Object.fromEntries(new URL(pfvCall!.request.url).searchParams);
+      expect(pfvParams).toEqual({
+        captive: 'false',
+        created_d1: '2020-01-01',
+        created_d2: '2026-01-01',
+        d1: '2020-01-01',
+        d2: '2025-12-31',
+        iconic_taxa: 'Insecta',
+        place_id: '31',
+        project_id: '227779',
+        quality_grade: 'research',
+        taxon_id: '48662',
+        user_login: 'kueda',
+      });
+      expect(pfvParams).not.toHaveProperty('interval');
+      expect(pfvParams).not.toHaveProperty('date_field');
+
+      const sc = result.structuredContent as {
+        annotation_series: Array<{
+          attribute: string | null;
+          term_id: number | null;
+          value: string | null;
+          term_value_id: number | null;
+          total: number;
+          buckets: Array<{ key: string; count: number }>;
+        }>;
+      };
+      expect(sc.annotation_series).toHaveLength(2);
+      expect(sc.annotation_series[0]).toMatchObject({
+        attribute: 'Life Stage',
+        term_id: 1,
+        value: 'Adult',
+        term_value_id: 2,
+        total: 12_489,
+      });
+      expect(sc.annotation_series[1]).toMatchObject({
+        attribute: 'Life Stage',
+        term_id: 1,
+        value: 'Larva',
+        term_value_id: 6,
+        total: 5_762,
+      });
+      expect(sc.annotation_series[1]!.buckets.slice(5, 9)).toEqual([
+        { key: '6', count: 445 },
+        { key: '7', count: 1537 },
+        { key: '8', count: 2345 },
+        { key: '9', count: 1293 },
+      ]);
+
+      const text = (result.content ?? [])
+        .map((block) => ('text' in block ? block.text : ''))
+        .join('\n');
+      expect(text).toContain('### Annotation series');
+      expect(text).toContain('Life Stage = Adult');
+      expect(text).toContain('Life Stage = Larva');
+      expect(text).toContain('term_id 1');
+      expect(text).toContain('term_value_id 6');
+      expect(text).toContain('5762');
+      expect(text).toContain('6: 445');
+      expect(text).toContain('8: 2345');
+
+      // Repeat the exact call on the same context state: 0 additional upstream requests
+      const ctx = createMockContext({ errors: inaturalistGetHistogram.errors });
+      const parsed = inaturalistGetHistogram.input.parse({
+        taxon_id: 48662,
+        place_id: 31,
+        by_annotation: true,
+      });
+      const callsBefore = http.calls.length;
+      const first = await inaturalistGetHistogram.handler(parsed, ctx);
+      const callsAfterFirst = http.calls.length;
+      const repeat = await inaturalistGetHistogram.handler(parsed, ctx);
+      expect(callsAfterFirst - callsBefore).toBe(3); // histogram + popular_field_values + supplemental taxa/48662
+      expect(http.calls.length - callsAfterFirst).toBe(0);
+      expect(repeat).toEqual(first);
+    } finally {
+      http.restore();
+    }
+  });
+
+  it('preserves undated casual count > 12-month sum (02-monarch-global) and co-occurring annotations on term_id/term_value_id filter (10-monarch-ohio-larva)', async () => {
+    const http = createFetchMock([
+      {
+        match: (req) => new URL(req.url).pathname === '/v1/observations/histogram',
+        respond: () =>
+          Response.json({
+            results: { month_of_year: { '6': 444, '7': 1535, '8': 2345, '9': 1293 } },
+          }),
+      },
+      {
+        match: (req) => new URL(req.url).pathname === '/v1/observations/popular_field_values',
+        respond: (req) => {
+          const sp = new URL(req.url).searchParams;
+          if (sp.get('term_id') === '1' && sp.get('term_value_id') === '6') {
+            return Response.json({
+              total_results: 2,
+              results: [
+                {
+                  count: 5759,
+                  month_of_year: {
+                    '1': 0,
+                    '2': 0,
+                    '3': 0,
+                    '4': 6,
+                    '5': 70,
+                    '6': 444,
+                    '7': 1535,
+                    '8': 2345,
+                    '9': 1293,
+                    '10': 65,
+                    '11': 1,
+                    '12': 0,
+                  },
+                  controlled_attribute: { id: 1, label: 'Life Stage' },
+                  controlled_value: { id: 6, label: 'Larva' },
+                },
+                {
+                  count: 1169,
+                  month_of_year: {
+                    '1': 0,
+                    '2': 0,
+                    '3': 0,
+                    '4': 1,
+                    '5': 16,
+                    '6': 76,
+                    '7': 283,
+                    '8': 529,
+                    '9': 249,
+                    '10': 14,
+                    '11': 1,
+                    '12': 0,
+                  },
+                  controlled_attribute: { id: 17, label: 'Alive or Dead' },
+                  controlled_value: { id: 18, label: 'Alive' },
+                },
+              ],
+            });
+          }
+          return Response.json({
+            total_results: 1,
+            results: [
+              {
+                count: 351_605,
+                month_of_year: {
+                  '1': 6988,
+                  '2': 7213,
+                  '3': 11708,
+                  '4': 14888,
+                  '5': 15149,
+                  '6': 18059,
+                  '7': 60454,
+                  '8': 70462,
+                  '9': 62424,
+                  '10': 52590,
+                  '11': 21794,
+                  '12': 9458,
+                },
+                controlled_attribute: { id: 1, label: 'Life Stage' },
+                controlled_value: { id: 2, label: 'Adult' },
+              },
+            ],
+          });
+        },
+      },
+      {
+        match: 'https://api.inaturalist.org/v1/taxa/48662',
+        respond: () =>
+          Response.json({
+            results: [{ id: 48662, name: 'Danaus plexippus', is_active: true }],
+          }),
+      },
+      {
+        match: 'https://api.inaturalist.org/v1/controlled_terms',
+        respond: () =>
+          Response.json({
+            results: [
+              {
+                id: 1,
+                label: 'Life Stage',
+                multivalued: false,
+                values: [{ id: 6, label: 'Larva', blocking: false }],
+              },
+            ],
+          }),
+      },
+    ]);
+    vi.mocked(getINaturalistService).mockReturnValue(
+      new INaturalistService({
+        userAgent: 'inaturalist-mcp-server/test (+https://example.test)',
+        minRequestIntervalMs: 0,
+        maxConcurrentRequests: 4,
+        dailyRequestBudget: 1000,
+      }),
+    );
+    http.install();
+    try {
+      const globalResult = await runToolContract(inaturalistGetHistogram, {
+        taxon_id: 48662,
+        quality_grade: ['research', 'needs_id', 'casual'],
+        by_annotation: true,
+      });
+      expect(globalResult.isError).toBeFalsy();
+      expect(globalResult.structuredContent).toMatchObject({
+        annotation_series: [{ value: 'Adult', total: 351_605 }],
+      });
+
+      const larvaResult = await runToolContract(inaturalistGetHistogram, {
+        taxon_id: 48662,
+        place_id: 31,
+        term_id: [1],
+        term_value_id: [6],
+        by_annotation: true,
+      });
+      expect(larvaResult.isError).toBeFalsy();
+      expect(larvaResult.structuredContent).toMatchObject({
+        annotation_series: [
+          { attribute: 'Life Stage', term_id: 1, value: 'Larva', term_value_id: 6, total: 5759 },
+          {
+            attribute: 'Alive or Dead',
+            term_id: 17,
+            value: 'Alive',
+            term_value_id: 18,
+            total: 1169,
+          },
+        ],
+      });
+    } finally {
+      http.restore();
+    }
+  });
+
+  it('returns annotation_series: [] with explicit empty text on an empty cohort (12-empty-cohort)', async () => {
+    fake.getHistogram.mockResolvedValue(
+      Array.from({ length: 12 }, (_, i) => ({ key: String(i + 1), count: 0 })),
+    );
+    fake.getAnnotationSeries.mockResolvedValue([]);
+
+    const result = await runToolContract(inaturalistGetHistogram, {
+      taxon_id: 48662,
+      place_id: 31,
+      d1: '1900-01-01',
+      d2: '1900-01-02',
+      by_annotation: true,
+    });
+
+    expect(result.isError).toBeFalsy();
+    expect(result.structuredContent).toMatchObject({
+      total: 0,
+      annotation_series: [],
+    });
+    const text = (result.content ?? [])
+      .map((block) => ('text' in block ? block.text : ''))
+      .join('\n');
+    expect(text).toContain('### Annotation series');
+    expect(text).toContain('No annotated observations were recorded for this cohort.');
+  });
+
+  it('propagates primary errors from popular_field_values and skips supplemental lookups', async () => {
+    fake.getHistogram.mockResolvedValue([{ key: '1', count: 5 }]);
+    fake.getAnnotationSeries.mockRejectedValue(
+      new McpError(JsonRpcErrorCode.ServiceUnavailable, 'Upstream 503'),
+    );
+
+    const result = await runToolContract(inaturalistGetHistogram, {
+      taxon_id: 48662,
+      term_id: [1],
+      by_annotation: true,
+    });
+
+    expect(result.isError).toBe(true);
+    expect(result.structuredContent).toMatchObject({
+      error: { code: JsonRpcErrorCode.ServiceUnavailable },
+    });
+    expect(fake.getTaxonLifecycle).not.toHaveBeenCalled();
+    expect(fake.getControlledTermsSupplemental).not.toHaveBeenCalled();
+  });
+
+  it('keeps annotation_series intact when bucket_offset slices or passes the end of buckets', async () => {
+    const months = Array.from({ length: 12 }, (_, i) => ({ key: String(i + 1), count: i + 1 }));
+    const series = [
+      {
+        attribute: 'Life Stage',
+        term_id: 1,
+        value: 'Larva',
+        term_value_id: 6,
+        total: 78,
+        buckets: months,
+      },
+    ];
+    fake.getHistogram.mockResolvedValue(months);
+    fake.getAnnotationSeries.mockResolvedValue(series);
+
+    const sliced = await runToolContract(inaturalistGetHistogram, {
+      by_annotation: true,
+      bucket_offset: 6,
+    });
+    expect(sliced.isError).toBeFalsy();
+    expect(sliced.structuredContent).toMatchObject({
+      buckets: months.slice(6),
+      annotation_series: series,
+    });
+
+    const pastEnd = await runToolContract(inaturalistGetHistogram, {
+      by_annotation: true,
+      bucket_offset: 12,
+    });
+    expect(pastEnd.isError).toBeFalsy();
+    expect(pastEnd.structuredContent).toMatchObject({
+      buckets: [],
+      annotation_series: series,
+      notice: expect.stringContaining('bucket_offset 12 is past the end'),
+    });
+  });
+
+  it('escapes annotation_series labels for CommonMark round-trip and handles null labels/ids', () => {
+    const nastyAttr = '[Life] *Stage* `tick` &amp;\r\nnext';
+    const nastyVal = '<b>Larva</b> _stage_';
+    const [block] =
+      inaturalistGetHistogram.format?.({
+        interval: 'month_of_year',
+        buckets: [{ key: '1', count: 1 }],
+        total: 1,
+        next_bucket_offset: null,
+        annotation_series: [
+          {
+            attribute: nastyAttr,
+            term_id: 1,
+            value: nastyVal,
+            term_value_id: 6,
+            total: 1,
+            buckets: [{ key: '1', count: 1 }],
+          },
+          {
+            attribute: null,
+            term_id: null,
+            value: null,
+            term_value_id: null,
+            total: 0,
+            buckets: [{ key: '1', count: 0 }],
+          },
+        ],
+      }) ?? [];
+    const text = block && 'text' in block ? block.text : '';
+    expect(markdownText(text)).toContain(nastyAttr);
+    expect(markdownText(text)).toContain(nastyVal);
+    expect(
+      markdownNodes(text).filter((node) => node.type === 'code' || node.type === 'html_inline'),
+    ).toEqual([]);
+    expect(text).toContain(
+      'undecoded attribute = undecoded value — total 0 · term_id not published · term_value_id not published',
+    );
   });
 });

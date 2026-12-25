@@ -57,7 +57,7 @@ const EntrySchema = z
 
 export const inaturalistListReference = tool('inaturalist_list_reference', {
   description:
-    'Look up annotation attributes/values, quality grades, licences, ranks, iconic taxa, and conservation codes before filtering; unknown values can silently return nothing. Conservation codes decode the iucn level on taxon listings and, all but NE and DD, are the csi filter values, distinct from authority-specific taxon status text. With topic controlled_terms and taxon_id, also return observed annotation usage and counts.',
+    'Look up annotation attributes/values, quality grades, licences, ranks, iconic taxa, and conservation codes before filtering; unknown values can silently return nothing. Conservation codes decode the iucn level on taxon listings and, all but NE and DD, are the csi filter values, distinct from authority-specific taxon status text. With topic controlled_terms and taxon_id, also return worldwide observed annotation usage and counts across every quality grade, wild and captive.',
   annotations: { readOnlyHint: true, openWorldHint: true },
 
   input: z.object({
@@ -70,7 +70,7 @@ export const inaturalistListReference = tool('inaturalist_list_reference', {
       .min(1)
       .optional()
       .describe(
-        'Add annotation usage counts, most-used first; only with controlled_terms. Get the id from inaturalist_resolve_name.',
+        'Add worldwide annotation usage counts across every quality grade, wild and captive, most-used first; only with controlled_terms. Get the id from inaturalist_resolve_name.',
       ),
   }),
 
@@ -101,12 +101,18 @@ export const inaturalistListReference = tool('inaturalist_list_reference', {
               .describe(
                 'Value id for term_value_id alongside term_id; null when omitted upstream.',
               ),
-            count: z.number().describe('How many observations of this taxon carry the pair.'),
+            count: z
+              .number()
+              .describe(
+                'How many observations of this taxon carry the pair worldwide across every quality grade, wild and captive.',
+              ),
           })
           .describe('One attribute/value pair and how often it has been recorded.'),
       )
       .optional()
-      .describe('Annotation usage, most-used first; present with taxon_id.'),
+      .describe(
+        'Worldwide annotation usage across every quality grade, wild and captive (not filtered by area, quality grade, or captivity), most-used first; present with taxon_id.',
+      ),
   }),
 
   enrichment: {
@@ -213,7 +219,7 @@ export const inaturalistListReference = tool('inaturalist_list_reference', {
     }
 
     if (result.observed_usage) {
-      lines.push('', '### Observed usage');
+      lines.push('', '### Observed usage (worldwide, all quality grades, wild and captive)');
       for (const usage of result.observed_usage) {
         lines.push(
           `- ${inlineText(usage.attribute ?? 'undecoded attribute')} = ${inlineText(usage.value ?? 'undecoded value')} — ${usage.count} observations · term_id ${usage.term_id ?? 'not published'} · term_value_id ${usage.term_value_id ?? 'not published'}`,

@@ -27,6 +27,7 @@ import {
   buildControlledTermIndex,
   type ControlledTermIndex,
   histogramBuckets,
+  projectAnnotationSeries,
   projectControlledTerm,
   projectLeaderboardEntry,
   projectObservation,
@@ -43,6 +44,7 @@ import {
   threadCap,
 } from './projections.js';
 import type {
+  AnnotationSeries,
   CandidateKind,
   ControlledTerm,
   HistogramBucket,
@@ -163,7 +165,7 @@ function isCacheableControlledTerms(payload: unknown): boolean {
   return ControlledTermsEnvelope.safeParse(payload).success;
 }
 
-function isDegradableSupplementalError(err: unknown): boolean {
+function isDegradableSupplementalError(err: unknown): err is McpError {
   if (!(err instanceof McpError)) return false;
   return (
     err.data?.errorSource === 'FetchHttpError' ||
@@ -241,6 +243,8 @@ const IDENTIFICATION_PARAMS = [
   'user_login',
   'category',
   'current',
+  'is_change',
+  'taxon_active',
   'own_observation',
   'place_id',
   'quality_grade',
@@ -250,13 +254,23 @@ const IDENTIFICATION_PARAMS = [
   'observed_d2',
 ] as const;
 const optionalText = z.string().nullable().default(null);
-const IdentificationTaxon = z
+const IdentificationTaxonRecord = z.object({
+  id: z.int(),
+  name: optionalText,
+  rank: optionalText,
+  preferred_common_name: optionalText,
+  iconic_taxon_name: optionalText,
+  is_active: z.boolean().nullable().default(null),
+});
+const IdentificationTaxon = IdentificationTaxonRecord.nullable().default(null);
+const EmbeddedObservationIdentification = z.object({
+  id: z.int().optional(),
+  taxon: IdentificationTaxon,
+});
+const IdentificationTaxonChange = z
   .object({
     id: z.int(),
-    name: optionalText,
-    rank: optionalText,
-    preferred_common_name: optionalText,
-    iconic_taxon_name: optionalText,
+    type: optionalText,
   })
   .nullable()
   .default(null);
@@ -267,6 +281,8 @@ const IdentificationPage = z.object({
       id: z.int().positive(),
       user: z.object({ login: optionalText }).nullable().default(null),
       taxon: IdentificationTaxon,
+      taxon_change: IdentificationTaxonChange,
+      own_observation: z.boolean().nullable().default(null),
       category: optionalText,
       disagreement: z.boolean().nullable().default(null),
       current: z.boolean().nullish(),
@@ -279,11 +295,33 @@ const IdentificationPage = z.object({
           id: z.int().positive(),
           taxon: IdentificationTaxon,
           quality_grade: z.string().nullish(),
+          observed_on: optionalText,
+          user: z.object({ login: optionalText }).nullable().default(null),
+          place_guess: optionalText,
+          identifications: z.array(EmbeddedObservationIdentification).nullish(),
         })
         .nullish(),
     }),
   ),
 });
+const TaxaBatchEnvelope = z.object({
+  results: z.array(IdentificationTaxonRecord),
+});
+type ParsedIdentificationTaxon = z.infer<typeof IdentificationTaxonRecord>;
+
+function mergeIdentificationTaxon(
+  base: ParsedIdentificationTaxon,
+  source: ParsedIdentificationTaxon,
+): ParsedIdentificationTaxon {
+  return {
+    id: base.id,
+    name: base.name ?? source.name,
+    rank: base.rank ?? source.rank,
+    preferred_common_name: base.preferred_common_name ?? source.preferred_common_name,
+    iconic_taxon_name: base.iconic_taxon_name ?? source.iconic_taxon_name,
+    is_active: base.is_active ?? source.is_active,
+  };
+}
 const CategoryPage = z.object({
   results: z.array(z.object({ category: z.string(), count: z.int().nonnegative() })),
 });
@@ -325,7 +363,7 @@ const LEADERBOARD_PARAMS = [
 const PARAMETER_ALLOWLIST: Readonly<Record<Endpoint, ReadonlySet<string>>> = {
   controlled_terms: new Set(),
   'taxa/autocomplete': new Set(['q', 'rank', 'per_page']),
-  taxa: new Set(['q', 'rank', 'page', 'per_page', 'order_by', 'order']),
+  taxa: new Set(['id', 'is_active', 'q', 'rank', 'page', 'per_page', 'order_by', 'order']),
   search: new Set(['q', 'sources', 'per_page', 'page']),
   observations: new Set([
     ...AREA_PARAMS,
@@ -377,7 +415,13 @@ const PARAMETER_ALLOWLIST: Readonly<Record<Endpoint, ReadonlySet<string>>> = {
   ]),
   'observations/observers': new Set(LEADERBOARD_PARAMS),
   'observations/identifiers': new Set(LEADERBOARD_PARAMS),
-  'observations/popular_field_values': new Set(['taxon_id']),
+  'observations/popular_field_values': new Set([
+    ...AREA_PARAMS,
+    ...OBSERVATION_FILTER_PARAMS,
+    ...OBSERVER_PROJECT_PARAMS,
+    'created_d1',
+    'created_d2',
+  ]),
   'identifications/similar_species': new Set([
     ...AREA_PARAMS,
     'taxon_id',
@@ -430,6 +474,7 @@ const CACHE_TTL_SECONDS: Readonly<Partial<Record<Endpoint, number>>> = {
   'places/autocomplete': 21_600,
   'places/nearby': 21_600,
   'observations/histogram': 3_600,
+  'observations/popular_field_values': 3_600,
   'identifications/similar_species': 21_600,
 };
 
@@ -446,6 +491,14 @@ type RequestSpec = {
 type SupplementalFetchOptions = {
   redirect: 'manual';
   signal: AbortSignal;
+};
+
+type PrimaryWaiter = {
+  readonly cleanup: () => void;
+  readonly reject: (err: unknown) => void;
+  readonly resolve: () => void;
+  settled: boolean;
+  readonly signal: AbortSignal;
 };
 
 type SupplementalWaiter = {
@@ -475,21 +528,6 @@ const SEARCH_TYPE_TO_KIND: Readonly<Record<string, CandidateKind>> = {
   User: 'user',
 };
 
-function sleep(ms: number, signal: AbortSignal): Promise<void> {
-  if (signal.aborted) return Promise.reject(signal.reason);
-  return new Promise((resolve, reject) => {
-    const onAbort = () => {
-      clearTimeout(timer);
-      reject(signal.reason);
-    };
-    const timer = setTimeout(() => {
-      signal.removeEventListener('abort', onAbort);
-      resolve();
-    }, ms);
-    signal.addEventListener('abort', onAbort, { once: true });
-  });
-}
-
 /** Numeric taxon queries stay on autocomplete and have at most one match, even with a page. */
 export function isNumericTaxonQuery(q: string): boolean {
   return /^[1-9]\d*$/.test(q);
@@ -504,7 +542,9 @@ export class INaturalistService {
   /** Earliest wall-clock time the next outbound request may start. */
   private nextStartAt = 0;
   private active = 0;
-  private readonly waiting: Array<() => void> = [];
+  private readonly primaryQueue: PrimaryWaiter[] = [];
+  private primaryTimer: ReturnType<typeof setTimeout> | undefined;
+  private primaryTimerTarget = Number.POSITIVE_INFINITY;
   private readonly supplementalInFlight = new Map<string, SupplementalEntry>();
   private readonly supplementalQueue: SupplementalEntry[] = [];
   private supplementalTimer: ReturnType<typeof setTimeout> | undefined;
@@ -528,12 +568,11 @@ export class INaturalistService {
   // ─── Traffic shaping ────────────────────────────────────────────────────────
 
   /**
-   * Counts one outbound request against the per-UTC-day ceiling. The counter is
-   * per process and resets on restart — a guard rail for a shared egress IP, not
-   * an accounting system — and exhaustion fails loudly so the ceiling is never
-   * mistaken for an upstream outage.
+   * Verifies that the per-UTC-day ceiling still has room without spending a
+   * unit, rolling the counter over at UTC midnight. Exhaustion fails loudly so
+   * the ceiling is never mistaken for an upstream outage.
    */
-  private consumeBudget(): void {
+  private assertBudgetAvailable(): void {
     const today = new Date().toISOString().slice(0, 10);
     if (today !== this.budgetDate) {
       this.budgetDate = today;
@@ -553,46 +592,137 @@ export class INaturalistService {
         },
       );
     }
+  }
+
+  /**
+   * Counts one outbound request against the per-UTC-day ceiling. The counter is
+   * per process and resets on restart — a guard rail for a shared egress IP, not
+   * an accounting system.
+   */
+  private consumeBudget(): void {
+    this.assertBudgetAvailable();
     this.budgetUsed += 1;
   }
 
-  private async acquireSlot(): Promise<void> {
-    // Re-check after waking: a slot freed for this waiter can be taken by a
-    // caller that entered between the release and this continuation.
-    while (this.active >= this.maxConcurrentRequests) {
-      await new Promise<void>((resolve) => {
-        this.waiting.push(resolve);
-      });
+  private clearPrimaryTimer(): void {
+    if (this.primaryTimer !== undefined) {
+      clearTimeout(this.primaryTimer);
+      this.primaryTimer = undefined;
+      this.primaryTimerTarget = Number.POSITIVE_INFINITY;
     }
-    this.active += 1;
+  }
+
+  private armPrimaryTimer(targetAt: number): void {
+    if (this.primaryTimer !== undefined && this.primaryTimerTarget === targetAt) {
+      return;
+    }
+    this.clearPrimaryTimer();
+    const delay = Math.max(0, targetAt - Date.now());
+    this.primaryTimerTarget = targetAt;
+    this.primaryTimer = setTimeout(() => {
+      this.primaryTimer = undefined;
+      this.primaryTimerTarget = Number.POSITIVE_INFINITY;
+      this.pumpPrimaryQueue();
+    }, delay);
+  }
+
+  /**
+   * Dispatches ready FIFO primary waiters when both a concurrency slot and the
+   * shared start-interval window are open. Start spacing bounds the sustained
+   * rate; the in-flight cap bounds the burst. Slot, start window, and daily
+   * budget are claimed atomically at dispatch so a cancelled waiter leaves none
+   * of them spent.
+   */
+  private pumpPrimaryQueue(now = Date.now()): void {
+    for (;;) {
+      const waiter = this.primaryQueue[0];
+      if (!waiter) {
+        this.clearPrimaryTimer();
+        break;
+      }
+      if (waiter.settled) {
+        this.primaryQueue.shift();
+        continue;
+      }
+      if (waiter.signal.aborted) {
+        this.primaryQueue.shift();
+        waiter.settled = true;
+        waiter.cleanup();
+        waiter.reject(waiter.signal.reason);
+        continue;
+      }
+      if (this.active >= this.maxConcurrentRequests) {
+        this.clearPrimaryTimer();
+        break;
+      }
+      if (now < this.nextStartAt) {
+        this.armPrimaryTimer(this.nextStartAt);
+        break;
+      }
+      try {
+        this.consumeBudget();
+      } catch (err) {
+        this.primaryQueue.shift();
+        waiter.settled = true;
+        waiter.cleanup();
+        waiter.reject(err);
+        continue;
+      }
+      this.primaryQueue.shift();
+      waiter.settled = true;
+      waiter.cleanup();
+      this.active += 1;
+      this.nextStartAt = now + this.minRequestIntervalMs;
+      waiter.resolve();
+    }
+  }
+
+  private acquireDispatchTurn(signal: AbortSignal): Promise<void> {
+    if (signal.aborted) return Promise.reject(signal.reason);
+    return new Promise<void>((resolve, reject) => {
+      const onAbort = () => {
+        if (waiter.settled) return;
+        waiter.settled = true;
+        waiter.cleanup();
+        const idx = this.primaryQueue.indexOf(waiter);
+        const wasHead = idx === 0;
+        if (idx !== -1) this.primaryQueue.splice(idx, 1);
+        reject(signal.reason);
+        if (this.primaryQueue.length === 0) {
+          this.clearPrimaryTimer();
+          this.pumpSupplementalQueue();
+        } else if (wasHead) {
+          this.pumpPrimaryQueue();
+        }
+      };
+      const waiter: PrimaryWaiter = {
+        cleanup: () => {
+          signal.removeEventListener('abort', onAbort);
+        },
+        reject,
+        resolve,
+        settled: false,
+        signal,
+      };
+      signal.addEventListener('abort', onAbort, { once: true });
+      this.primaryQueue.push(waiter);
+      this.pumpPrimaryQueue();
+    });
   }
 
   private releaseSlot(): void {
     this.active -= 1;
-    this.waiting.shift()?.();
-  }
-
-  /**
-   * Holds the caller until the shared start-interval clock allows another
-   * request to begin. Separate knob from the in-flight cap: start spacing bounds
-   * the sustained rate, the cap bounds the burst.
-   */
-  private async awaitStartWindow(signal: AbortSignal): Promise<void> {
-    const now = Date.now();
-    const startAt = Math.max(now, this.nextStartAt);
-    this.nextStartAt = startAt + this.minRequestIntervalMs;
-    if (startAt > now) await sleep(startAt - now, signal);
+    this.pumpPrimaryQueue();
+    if (this.primaryQueue.length === 0) {
+      this.pumpSupplementalQueue();
+    }
   }
 
   private async paced<T>(ctx: Context, run: () => Promise<T>): Promise<T> {
-    this.consumeBudget();
-    await this.acquireSlot();
-    return this.runInSlot(ctx, run);
-  }
-
-  private async runInSlot<T>(ctx: Context, run: () => Promise<T>): Promise<T> {
+    ctx.signal.throwIfAborted();
+    this.assertBudgetAvailable();
+    await this.acquireDispatchTurn(ctx.signal);
     try {
-      await this.awaitStartWindow(ctx.signal);
       return await run();
     } finally {
       this.releaseSlot();
@@ -820,9 +950,10 @@ export class INaturalistService {
       },
       ctx,
     );
+    const results = readResultsArray(payload, 'search');
 
     const candidates: ResolvedCandidate[] = [];
-    for (const hit of payload.results ?? []) {
+    for (const hit of results) {
       const record = hit.record;
       const kind = SEARCH_TYPE_TO_KIND[hit.type ?? ''];
       if (!record || !kind || typeof record.id !== 'number') continue;
@@ -849,6 +980,40 @@ export class INaturalistService {
       });
     }
     return { total: payload.total_results ?? candidates.length, candidates };
+  }
+
+  /**
+   * Degradable broader taxon search used only after an unpaged, non-numeric,
+   * alphanumeric `type: "taxon"` autocomplete returns zero hits. Operational,
+   * upstream, and daily-budget failures degrade to `{ ok: false }` while caller
+   * cancellation and programmer errors propagate untouched.
+   */
+  async searchTaxaFallback(
+    q: string,
+    ctx: Context,
+  ): Promise<{ ok: true; total: number; candidates: ResolvedCandidate[] } | { ok: false }> {
+    ctx.signal.throwIfAborted();
+    try {
+      const result = await this.searchRecords({ q, sources: 'taxa', limit: 100 }, ctx);
+      const candidates = result.candidates.filter((candidate) => candidate.kind === 'taxon');
+      return { ok: true, total: result.total, candidates };
+    } catch (err) {
+      if (ctx.signal.aborted) throw err;
+      if (
+        (err instanceof Error && err.name === 'AbortError') ||
+        (err instanceof McpError && err.code === JsonRpcErrorCode.RequestCancelled)
+      ) {
+        throw err;
+      }
+      if (isDegradableSupplementalError(err)) {
+        ctx.log.debug('Broader taxon search fallback unavailable', {
+          code: err.code,
+          reason: err.data?.reason,
+        });
+        return { ok: false };
+      }
+      throw err;
+    }
   }
 
   // ─── Places ─────────────────────────────────────────────────────────────────
@@ -919,21 +1084,122 @@ export class INaturalistService {
       throw serializationError(
         'iNaturalist returned an invalid identification page. Retry the search.',
       );
+
+    const rows = parsed.data.results;
+
+    // Tier 1 (0 extra requests): index named taxa already embedded in this page.
+    const embeddedIdentTaxa = new Map<number, ParsedIdentificationTaxon>();
+    const pageObservationTaxa = new Map<number, ParsedIdentificationTaxon>();
+    for (const row of rows) {
+      for (const embedded of row.observation?.identifications ?? []) {
+        if (
+          embedded.taxon &&
+          embedded.taxon.name !== null &&
+          !embeddedIdentTaxa.has(embedded.taxon.id)
+        ) {
+          embeddedIdentTaxa.set(embedded.taxon.id, embedded.taxon);
+        }
+      }
+      const obsTaxon = row.observation?.taxon;
+      if (obsTaxon && obsTaxon.name !== null && !pageObservationTaxa.has(obsTaxon.id)) {
+        pageObservationTaxa.set(obsTaxon.id, obsTaxon);
+      }
+    }
+
+    const tier1Taxa = rows.map((row) => {
+      if (!row.taxon || row.taxon.name !== null) return row.taxon;
+      const taxonId = row.taxon.id;
+      const exactEmbedded = row.observation?.identifications?.find(
+        (oi) => oi.id === row.id && oi.taxon?.id === taxonId && oi.taxon.name !== null,
+      )?.taxon;
+      const source =
+        exactEmbedded ?? embeddedIdentTaxa.get(taxonId) ?? pageObservationTaxa.get(taxonId);
+      return source ? mergeIdentificationTaxon(row.taxon, source) : row.taxon;
+    });
+
+    // Tier 2 (supplemental fallback): only for IDs still unnamed after Tier 1.
+    const stillUnnamedIds = [
+      ...new Set(
+        tier1Taxa
+          .filter(
+            (taxon): taxon is ParsedIdentificationTaxon => taxon !== null && taxon.name === null,
+          )
+          .map((taxon) => taxon.id),
+      ),
+    ];
+
+    const fallbackTaxa = new Map<number, ParsedIdentificationTaxon>();
+    if (stillUnnamedIds.length > 0) {
+      ctx.signal.throwIfAborted();
+      const cachedReads = await Promise.all(
+        stillUnnamedIds.map(async (id) => {
+          const cached = await this.readCache<unknown>(
+            this.cacheKey({ endpoint: 'taxa', path: String(id) }),
+            ctx,
+          );
+          return [id, cached] as const;
+        }),
+      );
+      ctx.signal.throwIfAborted();
+
+      const uncachedIds: number[] = [];
+      for (const [id, cached] of cachedReads) {
+        const parsedCached = TaxaBatchEnvelope.safeParse(cached);
+        const match = parsedCached.success
+          ? parsedCached.data.results.find((entry) => entry.id === id && entry.name !== null)
+          : undefined;
+        if (match) fallbackTaxa.set(id, match);
+        else uncachedIds.push(id);
+      }
+
+      if (uncachedIds.length > 0) {
+        uncachedIds.sort((a, b) => a - b);
+        for (let offset = 0; offset < uncachedIds.length; offset += 200) {
+          const chunk = uncachedIds.slice(offset, offset + 200);
+          const payload = await this.readSupplemental(
+            {
+              endpoint: 'taxa',
+              params: { id: chunk, is_active: 'any', per_page: chunk.length },
+            },
+            ctx,
+            (body) => TaxaBatchEnvelope.safeParse(body).success,
+          );
+          ctx.signal.throwIfAborted();
+          const parsedBatch = TaxaBatchEnvelope.safeParse(payload);
+          if (!parsedBatch.success) continue;
+          for (const entry of parsedBatch.data.results) {
+            if (entry.name !== null && !fallbackTaxa.has(entry.id)) {
+              fallbackTaxa.set(entry.id, entry);
+            }
+          }
+        }
+      }
+    }
+
     return {
       total_results: parsed.data.total_results,
-      identifications: parsed.data.results.map((raw) => ({
-        id: raw.id,
-        ...proposalFields(raw),
-        current: raw.current ?? null,
-        from_vision: raw.vision ?? null,
-        observation: raw.observation
-          ? {
-              id: raw.observation.id,
-              taxon: projectTaxonSummary(raw.observation.taxon),
-              quality_grade: raw.observation.quality_grade ?? null,
-            }
-          : null,
-      })),
+      identifications: rows.map((raw, index) => {
+        const tier1 = tier1Taxa[index] ?? null;
+        const fallback = tier1?.name === null ? fallbackTaxa.get(tier1.id) : undefined;
+        const resolvedTaxon = tier1 && fallback ? mergeIdentificationTaxon(tier1, fallback) : tier1;
+        return {
+          id: raw.id,
+          ...proposalFields({ ...raw, taxon: resolvedTaxon }),
+          current: raw.current ?? null,
+          from_vision: raw.vision ?? null,
+          own_observation: raw.own_observation,
+          observation: raw.observation
+            ? {
+                id: raw.observation.id,
+                taxon: projectTaxonSummary(raw.observation.taxon),
+                quality_grade: raw.observation.quality_grade ?? null,
+                observed_on: raw.observation.observed_on,
+                observer: raw.observation.user?.login ?? null,
+                place_guess: raw.observation.place_guess,
+              }
+            : null,
+        };
+      }),
     };
   }
 
@@ -1053,6 +1319,27 @@ export class INaturalistService {
       ctx,
     );
     return histogramBuckets(payload, params.interval);
+  }
+
+  /**
+   * Monthly phenology curves for every annotation attribute/value pair recorded
+   * in the cohort, sorted descending by `total` with deterministic id tie-breaks.
+   * Uses the primary request pipeline (pacing, retry, 422 mapping, 1 h cache).
+   */
+  async getAnnotationSeries(params: QueryParams, ctx: Context): Promise<AnnotationSeries[]> {
+    const payload = await this.request<INaturalistEnvelope<RawPopularFieldValue>>(
+      { endpoint: 'observations/popular_field_values', params },
+      ctx,
+    );
+    return readResultsArray(payload, 'observations/popular_field_values')
+      .map(projectAnnotationSeries)
+      .sort(
+        (a, b) =>
+          b.total - a.total ||
+          (a.term_id ?? Number.POSITIVE_INFINITY) - (b.term_id ?? Number.POSITIVE_INFINITY) ||
+          (a.term_value_id ?? Number.POSITIVE_INFINITY) -
+            (b.term_value_id ?? Number.POSITIVE_INFINITY),
+      );
   }
 
   /**
@@ -1180,11 +1467,12 @@ export class INaturalistService {
     ctx.signal.throwIfAborted();
     const now = Date.now();
     /**
-     * nextStartAt includes reserved primary starts. Primaries waiting for
-     * a slot and earlier FIFO checks still need one interval each. Account
-     * for those starts without reserving them or extending the caller cutoff.
+     * Primaries stay in primaryQueue until dispatch, so each queued primary and
+     * earlier FIFO supplemental check still needs one interval beyond
+     * nextStartAt. Account for those starts without reserving them or extending
+     * the caller cutoff.
      */
-    const queuedStarts = this.waiting.length + this.supplementalQueue.length;
+    const queuedStarts = this.primaryQueue.length + this.supplementalQueue.length;
     const deadline = Math.min(
       Math.max(now, this.nextStartAt) +
         queuedStarts * this.minRequestIntervalMs +
@@ -1201,7 +1489,7 @@ export class INaturalistService {
       if (
         now >= this.nextStartAt &&
         this.supplementalQueue.length === 0 &&
-        (this.active >= this.maxConcurrentRequests || this.waiting.length > 0)
+        this.active >= this.maxConcurrentRequests
       ) {
         return;
       }
@@ -1424,8 +1712,11 @@ export class INaturalistService {
           }
         }
 
-        const maxDeadline = this.maxWaiterDeadline(entry);
         const now = Date.now();
+        if (this.primaryQueue.length > 0) {
+          this.pumpPrimaryQueue(now);
+        }
+        const maxDeadline = this.maxWaiterDeadline(entry);
         if (Math.max(now, this.nextStartAt) + MIN_FETCH_WINDOW_MS > maxDeadline) {
           this.settleSupplementalEntry(entry, undefined);
           continue;
@@ -1435,7 +1726,7 @@ export class INaturalistService {
           this.armSupplementalTimer(this.nextStartAt);
           break;
         }
-        if (this.active >= this.maxConcurrentRequests || this.waiting.length > 0) {
+        if (this.active >= this.maxConcurrentRequests) {
           this.settleSupplementalEntry(entry, undefined);
           continue;
         }
@@ -1526,8 +1817,24 @@ export class INaturalistService {
  * already logs the endpoint against this same request, which is where triage
  * reads it.
  */
+function readResultsArray<T>(payload: INaturalistEnvelope<T>, endpoint: Endpoint): T[] {
+  if (
+    typeof payload !== 'object' ||
+    payload === null ||
+    (payload.results !== undefined && !Array.isArray(payload.results))
+  ) {
+    throw serializationError('iNaturalist returned an unexpected response envelope.', {
+      endpoint,
+    });
+  }
+  return payload.results ?? [];
+}
+
 function mapUpstreamError(err: unknown, endpoint: Endpoint): unknown {
   if (!(err instanceof McpError)) return err;
+  // /v1/search takes none of the ID filter parameters below; do not let an
+  // echoed query string in a 422 body spoof a typed unknown_*_id error.
+  if (endpoint === 'search') return err;
   const status = err.data?.status;
   const body = err.data?.body;
   if (status !== 422 || typeof body !== 'string') return err;

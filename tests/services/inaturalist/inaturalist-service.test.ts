@@ -1304,6 +1304,555 @@ describe('daily request budget', () => {
       http.restore();
     }
   });
+
+  it('fails immediately pre-queue when budget is already spent and resets after UTC midnight', async () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date('2026-12-25T23:59:59.500Z'));
+    const pending = Promise.withResolvers<Response>();
+    const http = createFetchMock([
+      {
+        once: true,
+        match: /\/observations/,
+        respond: () => pending.promise,
+      },
+      {
+        match: /\/observations/,
+        respond: () => Response.json({ total_results: 0, results: [] }),
+      },
+    ]);
+    http.install();
+    try {
+      const service = newService({
+        minRequestIntervalMs: 1100,
+        maxConcurrentRequests: 1,
+        dailyRequestBudget: 1,
+      });
+      const first = service.searchObservations({ place_id: 1 }, new Set(), createMockContext());
+      // Slot is occupied and pacing window is closed, yet budget exhaustion fails immediately.
+      await expect(
+        service.searchObservations({ place_id: 2 }, new Set(), createMockContext()),
+      ).rejects.toMatchObject({
+        data: { reason: 'rate_budget_exhausted', retryable: false },
+      });
+      expect(http.calls).toHaveLength(1);
+
+      pending.resolve(Response.json({ total_results: 0, results: [] }));
+      await first;
+
+      // Advance past UTC midnight and past the 1100 ms start window.
+      await vi.advanceTimersByTimeAsync(1100);
+      await service.searchObservations({ place_id: 3 }, new Set(), createMockContext());
+      expect(http.calls).toHaveLength(2);
+    } finally {
+      http.restore();
+    }
+  });
+});
+
+describe('primary queue cancellation and fairness', () => {
+  it('leaves nextStartAt and daily budget untouched after 20 cancelled queued calls at default pacing', async () => {
+    vi.useFakeTimers();
+    const t0 = Date.now();
+    const starts: number[] = [];
+    const http = createFetchMock([
+      {
+        match: /\/observations/,
+        respond: (req) => {
+          starts.push(Date.now() - t0);
+          return new Promise<Response>((resolve, reject) => {
+            const timer = setTimeout(
+              () => resolve(Response.json({ total_results: 0, results: [] })),
+              700,
+            );
+            req.signal.addEventListener(
+              'abort',
+              () => {
+                clearTimeout(timer);
+                reject(req.signal.reason);
+              },
+              { once: true },
+            );
+          });
+        },
+      },
+    ]);
+    http.install();
+    try {
+      const service = newService({
+        minRequestIntervalMs: 1100,
+        maxConcurrentRequests: 4,
+        dailyRequestBudget: 20,
+      });
+
+      const controllers = Array.from({ length: 20 }, () => new AbortController());
+      const cancelledCalls = controllers.map((c, idx) =>
+        service
+          .searchObservations(
+            { place_id: 31, page: idx + 1 },
+            new Set(),
+            createMockContext({ signal: c.signal }),
+          )
+          .then(
+            () => 'resolved',
+            (err: unknown) => err,
+          ),
+      );
+
+      await vi.advanceTimersByTimeAsync(600);
+      expect(starts).toEqual([0]);
+
+      for (const c of controllers) c.abort(new DOMException('Cancelled', 'AbortError'));
+      const outcomes = await Promise.all(cancelledCalls);
+      for (const outcome of outcomes) {
+        expect(outcome).not.toBe('resolved');
+      }
+      // Only the 1 call already in flight reached fetch; 19 queued calls never did.
+      expect(http.calls).toHaveLength(1);
+
+      // Call #21 enters at t=600 and must dispatch at t=1100 (1 interval after call 1), not t=22000.
+      const call21 = service.searchObservations({ place_id: 31 }, new Set(), createMockContext());
+      await vi.advanceTimersByTimeAsync(500);
+      expect(starts).toEqual([0, 1100]);
+      await vi.advanceTimersByTimeAsync(700);
+      await call21;
+
+      // Remaining 18 units of the 20-request budget succeed (1 in-flight abort + 19 completed = 20).
+      for (let i = 0; i < 18; i++) {
+        const next = service.searchObservations({ place_id: 31 }, new Set(), createMockContext());
+        await vi.advanceTimersByTimeAsync(1100 + 700);
+        await next;
+      }
+      expect(http.calls).toHaveLength(20);
+
+      await expect(
+        service.searchObservations({ place_id: 31 }, new Set(), createMockContext()),
+      ).rejects.toMatchObject({
+        data: { reason: 'rate_budget_exhausted', retryable: false },
+      });
+      expect(http.calls).toHaveLength(20);
+    } finally {
+      http.restore();
+    }
+  });
+
+  it('rejects aborted slot waiters immediately while at maxConcurrentRequests and hands off on releaseSlot', async () => {
+    vi.useFakeTimers();
+    const t0 = Date.now();
+    const starts: number[] = [];
+    const firstPending = Promise.withResolvers<Response>();
+    const http = createFetchMock([
+      {
+        once: true,
+        match: /\/observations/,
+        respond: () => {
+          starts.push(Date.now() - t0);
+          return firstPending.promise;
+        },
+      },
+      {
+        match: /\/observations/,
+        respond: () => {
+          starts.push(Date.now() - t0);
+          return Response.json({ total_results: 0, results: [] });
+        },
+      },
+    ]);
+    http.install();
+    try {
+      const service = newService({
+        minRequestIntervalMs: 100,
+        maxConcurrentRequests: 1,
+        dailyRequestBudget: 2,
+      });
+
+      const p1 = service.searchObservations({ place_id: 1 }, new Set(), createMockContext());
+      const c2 = new AbortController();
+      const c3 = new AbortController();
+      const p2 = expect(
+        service.searchObservations(
+          { place_id: 2 },
+          new Set(),
+          createMockContext({ signal: c2.signal }),
+        ),
+      ).rejects.toMatchObject({ name: 'AbortError' });
+      const p3 = expect(
+        service.searchObservations(
+          { place_id: 3 },
+          new Set(),
+          createMockContext({ signal: c3.signal }),
+        ),
+      ).rejects.toMatchObject({ name: 'AbortError' });
+      const p4 = service.searchObservations({ place_id: 4 }, new Set(), createMockContext());
+
+      // Abort middle (p3) and head (p2) while p1 still holds the sole slot.
+      c3.abort(new DOMException('Cancelled p3', 'AbortError'));
+      c2.abort(new DOMException('Cancelled p2', 'AbortError'));
+      await Promise.all([p2, p3]);
+      expect(starts).toEqual([0]);
+
+      // Advance past minRequestIntervalMs (100 ms), then release p1's slot.
+      await vi.advanceTimersByTimeAsync(150);
+      firstPending.resolve(Response.json({ total_results: 0, results: [] }));
+      await Promise.all([p1, p4]);
+
+      // p4 dispatched immediately on releaseSlot without any delay from aborted p2/p3.
+      expect(starts).toEqual([0, 150]);
+      // Only p1 and p4 spent budget (2 of 2); a 5th call hits rate_budget_exhausted.
+      await expect(
+        service.searchObservations({ place_id: 5 }, new Set(), createMockContext()),
+      ).rejects.toMatchObject({
+        data: { reason: 'rate_budget_exhausted', retryable: false },
+      });
+    } finally {
+      http.restore();
+    }
+  });
+
+  it('yields supplemental timer ticks to ready primaries without dropping while slots are free', async () => {
+    vi.useFakeTimers();
+    const t0 = Date.now();
+    const starts: Array<{ path: string; at: number }> = [];
+    const inactive5112 = rawTaxon({
+      id: 5112,
+      is_active: false,
+      current_synonymous_taxon_ids: [1579017],
+    });
+    const http = createFetchMock([
+      {
+        match: /\/observations/,
+        respond: (req) => {
+          starts.push({ path: new URL(req.url).pathname, at: Date.now() - t0 });
+          return Response.json({ total_results: 0, results: [] });
+        },
+      },
+      {
+        match: /\/taxa\/5112$/,
+        respond: (req) => {
+          starts.push({ path: new URL(req.url).pathname, at: Date.now() - t0 });
+          return Response.json({ results: [inactive5112] });
+        },
+      },
+    ]);
+    http.install();
+    try {
+      const service = newService({
+        minRequestIntervalMs: 1100,
+        maxConcurrentRequests: 4,
+        dailyRequestBudget: 10,
+      });
+      const ctx = createMockContext();
+
+      await service.searchObservations({ place_id: 1 }, new Set(), ctx);
+      // Queue supplemental FIRST so its timer registers ahead of primaryTimer for t=1100.
+      const supplemental = service.getTaxonLifecycle(5112, ctx);
+      await vi.advanceTimersByTimeAsync(100);
+      const p2 = service.searchObservations({ place_id: 2 }, new Set(), ctx);
+      const p3 = service.searchObservations({ place_id: 3 }, new Set(), ctx);
+
+      await vi.advanceTimersByTimeAsync(3300);
+      await Promise.all([p2, p3]);
+      expect(await supplemental).toEqual({
+        is_active: false,
+        current_synonymous_taxon_ids: [1579017],
+      });
+      expect(starts).toEqual([
+        { path: '/v1/observations', at: 0 },
+        { path: '/v1/observations', at: 1100 },
+        { path: '/v1/observations', at: 2200 },
+        { path: '/v1/taxa/5112', at: 3300 },
+      ]);
+    } finally {
+      http.restore();
+    }
+  });
+
+  it('accounts for waiting primaries in supplemental deadlines across 4 parallel calls at default pacing', async () => {
+    vi.useFakeTimers();
+    const t0 = Date.now();
+    const starts: Array<{ path: string; at: number }> = [];
+    const ids = [5112, 9135, 7428, 13632] as const;
+    const delayed = (body: unknown, ms: number) =>
+      new Promise<Response>((resolve) => {
+        setTimeout(() => resolve(Response.json(body)), ms);
+      });
+    const http = createFetchMock([
+      {
+        match: /\/observations\/species_counts\?/,
+        respond: (req) => {
+          starts.push({ path: new URL(req.url).pathname, at: Date.now() - t0 });
+          return delayed({ total_results: 0, results: [] }, 500);
+        },
+      },
+      {
+        match: /\/taxa\/\d+$/,
+        respond: (req) => {
+          starts.push({ path: new URL(req.url).pathname, at: Date.now() - t0 });
+          const id = Number(new URL(req.url).pathname.split('/').at(-1));
+          return delayed(
+            {
+              results: [
+                rawTaxon(
+                  id === 5112
+                    ? { id: 5112, is_active: false, current_synonymous_taxon_ids: [1579017] }
+                    : { id, is_active: true, current_synonymous_taxon_ids: null },
+                ),
+              ],
+            },
+            300,
+          );
+        },
+      },
+    ]);
+    http.install();
+    try {
+      const service = newService({
+        minRequestIntervalMs: 1100,
+        maxConcurrentRequests: 4,
+        dailyRequestBudget: 20,
+      });
+      const ctx = createMockContext();
+      const pending = Promise.all(
+        ids.map(async (id) => {
+          await service.getSpeciesCounts({ taxon_id: id, place_id: 46, page: 1, per_page: 1 }, ctx);
+          return service.getTaxonLifecycle(id, ctx);
+        }),
+      );
+
+      await vi.advanceTimersByTimeAsync(9000);
+      expect(await pending).toEqual([
+        { is_active: false, current_synonymous_taxon_ids: [1579017] },
+        { is_active: true },
+        { is_active: true },
+        { is_active: true },
+      ]);
+      expect(starts).toEqual([
+        { path: '/v1/observations/species_counts', at: 0 },
+        { path: '/v1/observations/species_counts', at: 1100 },
+        { path: '/v1/observations/species_counts', at: 2200 },
+        { path: '/v1/observations/species_counts', at: 3300 },
+        { path: '/v1/taxa/5112', at: 4400 },
+        { path: '/v1/taxa/9135', at: 5500 },
+        { path: '/v1/taxa/7428', at: 6600 },
+        { path: '/v1/taxa/13632', at: 7700 },
+      ]);
+    } finally {
+      http.restore();
+    }
+  });
+
+  it('wakes a waiting supplemental lookup cleanly when the last queued primary aborts', async () => {
+    vi.useFakeTimers();
+    const t0 = Date.now();
+    const starts: Array<{ path: string; at: number }> = [];
+    const inactive5112 = rawTaxon({
+      id: 5112,
+      is_active: false,
+      current_synonymous_taxon_ids: [1579017],
+    });
+    const http = createFetchMock([
+      {
+        match: /\/observations/,
+        respond: (req) => {
+          starts.push({ path: new URL(req.url).pathname, at: Date.now() - t0 });
+          return Response.json({ total_results: 0, results: [] });
+        },
+      },
+      {
+        match: /\/taxa\/5112$/,
+        respond: (req) => {
+          starts.push({ path: new URL(req.url).pathname, at: Date.now() - t0 });
+          return Response.json({ results: [inactive5112] });
+        },
+      },
+    ]);
+    http.install();
+    try {
+      const service = newService({
+        minRequestIntervalMs: 1100,
+        maxConcurrentRequests: 4,
+      });
+      const ctx = createMockContext();
+      await service.searchObservations({ place_id: 1 }, new Set(), ctx);
+
+      const abortP2 = new AbortController();
+      const p2 = expect(
+        service.searchObservations(
+          { place_id: 2 },
+          new Set(),
+          createMockContext({ signal: abortP2.signal }),
+        ),
+      ).rejects.toMatchObject({ name: 'AbortError' });
+      const supplemental = service.getTaxonLifecycle(5112, ctx);
+
+      await vi.advanceTimersByTimeAsync(300);
+      abortP2.abort(new DOMException('Cancelled p2', 'AbortError'));
+      await p2;
+
+      // Supplemental takes the freed t=1100 window rather than waiting until t=2200.
+      await vi.advanceTimersByTimeAsync(800);
+      expect(await supplemental).toEqual({
+        is_active: false,
+        current_synonymous_taxon_ids: [1579017],
+      });
+      expect(starts).toEqual([
+        { path: '/v1/observations', at: 0 },
+        { path: '/v1/taxa/5112', at: 1100 },
+      ]);
+    } finally {
+      http.restore();
+    }
+  });
+
+  it('handles cancellation during retry backoff and while a retry is queued while preserving retry budget charges', async () => {
+    vi.useFakeTimers();
+
+    // 1. Cancel during retry backoff: only attempt 1 spends budget and nextStartAt.
+    {
+      const t0 = Date.now();
+      const starts: number[] = [];
+      const http = createFetchMock([
+        {
+          once: true,
+          match: /\/observations/,
+          respond: () => {
+            starts.push(Date.now() - t0);
+            return new Response('unavailable', { status: 503 });
+          },
+        },
+        {
+          match: /\/observations/,
+          respond: () => {
+            starts.push(Date.now() - t0);
+            return Response.json({ total_results: 0, results: [] });
+          },
+        },
+      ]);
+      http.install();
+      try {
+        const service = newService({ minRequestIntervalMs: 100, dailyRequestBudget: 2 });
+        const controller = new AbortController();
+        const failing = expect(
+          service.searchObservations(
+            { place_id: 1 },
+            new Set(),
+            createMockContext({ signal: controller.signal }),
+          ),
+        ).rejects.toMatchObject({ name: 'AbortError' });
+
+        await vi.advanceTimersByTimeAsync(500);
+        controller.abort(new DOMException('Cancelled during backoff', 'AbortError'));
+        await failing;
+        expect(starts).toEqual([0]);
+
+        // Next call dispatches immediately at t=500 (past t=100) using unit 2 of 2.
+        await service.searchObservations({ place_id: 2 }, new Set(), createMockContext());
+        expect(starts).toEqual([0, 500]);
+        await expect(
+          service.searchObservations({ place_id: 3 }, new Set(), createMockContext()),
+        ).rejects.toMatchObject({
+          data: { reason: 'rate_budget_exhausted', retryable: false },
+        });
+      } finally {
+        http.restore();
+      }
+    }
+
+    // 2. Retry queued behind an active call and aborted spends no 2nd unit; dispatched retry does.
+    {
+      const blocker = Promise.withResolvers<Response>();
+      let attempt = 0;
+      const http = createFetchMock([
+        {
+          match: /place_id=10/,
+          respond: () => {
+            attempt += 1;
+            if (attempt === 1) return new Response('unavailable', { status: 503 });
+            return Response.json({ total_results: 0, results: [] });
+          },
+        },
+        {
+          once: true,
+          match: /place_id=20/,
+          respond: () => blocker.promise,
+        },
+        {
+          match: /\/observations/,
+          respond: () => Response.json({ total_results: 0, results: [] }),
+        },
+      ]);
+      http.install();
+      try {
+        const service = newService({
+          minRequestIntervalMs: 100,
+          maxConcurrentRequests: 1,
+          dailyRequestBudget: 3,
+        });
+        const retryController = new AbortController();
+        const retrying = expect(
+          service.searchObservations(
+            { place_id: 10 },
+            new Set(),
+            createMockContext({ signal: retryController.signal }),
+          ),
+        ).rejects.toMatchObject({ name: 'AbortError' });
+
+        // Attempt 1 returned 503 (unit 1) and entered backoff (~2000 ms).
+        await vi.advanceTimersByTimeAsync(200);
+        const holding = service.searchObservations(
+          { place_id: 20 },
+          new Set(),
+          createMockContext(),
+        );
+        // Advance past retry backoff so attempt 2 is queued behind `holding`.
+        await vi.advanceTimersByTimeAsync(3000);
+        retryController.abort(new DOMException('Cancelled queued retry', 'AbortError'));
+        await retrying;
+
+        blocker.resolve(Response.json({ total_results: 0, results: [] }));
+        await holding;
+
+        // Unit 3 is still available because the aborted retry attempt never dispatched.
+        await service.searchObservations({ place_id: 30 }, new Set(), createMockContext());
+        expect(http.calls).toHaveLength(3);
+      } finally {
+        http.restore();
+      }
+    }
+
+    // 3. A completed retry still charges one daily budget unit per dispatched attempt.
+    {
+      let attempt = 0;
+      const http = createFetchMock([
+        {
+          match: /\/observations/,
+          respond: () => {
+            attempt += 1;
+            if (attempt === 1) return new Response('unavailable', { status: 503 });
+            return Response.json({ total_results: 0, results: [] });
+          },
+        },
+      ]);
+      http.install();
+      try {
+        const service = newService({ minRequestIntervalMs: 100, dailyRequestBudget: 2 });
+        const recovered = service.searchObservations(
+          { place_id: 40 },
+          new Set(),
+          createMockContext(),
+        );
+        await vi.advanceTimersByTimeAsync(3000);
+        await recovered;
+        expect(http.calls).toHaveLength(2);
+        await expect(
+          service.searchObservations({ place_id: 41 }, new Set(), createMockContext()),
+        ).rejects.toMatchObject({
+          data: { reason: 'rate_budget_exhausted', retryable: false },
+        });
+      } finally {
+        http.restore();
+      }
+    }
+  });
 });
 
 describe('outbound request headers', () => {
@@ -2110,4 +2659,283 @@ describe('isNumericTaxonQuery timing', () => {
     },
     NO_WALL_CLOCK_TIMEOUT,
   );
+});
+
+describe('searchIdentifications two-tier taxon resolution, taxon_change, filters, and sighting context', () => {
+  it('resolves stripped proposal taxa in Tier 1 order (exact oi.id > page embedded > page observation.taxon) with 0 extra requests', async () => {
+    const http = createFetchMock([
+      {
+        match: /\/v1\/identifications\?/,
+        respond: () =>
+          Response.json({
+            total_results: 3,
+            results: [
+              // Row 1: exact oi.id === row.id match takes precedence over another embedded entry for the same taxon.id.
+              {
+                id: 940222575,
+                user: { login: 'id_one' },
+                current: false,
+                category: 'maverick',
+                disagreement: null,
+                vision: false,
+                own_observation: false,
+                taxon_change: null,
+                taxon: { id: 5085, rank: 'genus', is_active: true },
+                observation: {
+                  id: 300001,
+                  observed_on: '2026-08-01',
+                  user: { login: 'obs_one' },
+                  place_guess: 'Seattle, WA',
+                  quality_grade: 'research',
+                  taxon: {
+                    id: 1579017,
+                    name: 'Astur cooperii',
+                    rank: 'species',
+                    preferred_common_name: "Cooper's Hawk",
+                    iconic_taxon_name: 'Aves',
+                    is_active: true,
+                  },
+                  identifications: [
+                    {
+                      id: 940000000,
+                      taxon: {
+                        id: 5085,
+                        name: 'Other Embedded Copy',
+                        rank: 'genus',
+                        preferred_common_name: 'Other Common',
+                        iconic_taxon_name: 'Aves',
+                        is_active: false,
+                      },
+                    },
+                    {
+                      id: 940222575,
+                      taxon: {
+                        id: 5085,
+                        name: 'Accipiter',
+                        rank: 'genus',
+                        preferred_common_name: 'True Accipiters',
+                        iconic_taxon_name: 'Aves',
+                        is_active: true,
+                      },
+                    },
+                  ],
+                },
+              },
+              // Row 2: no observation.identifications, resolves from page embedded taxon 5085.
+              {
+                id: 940222576,
+                user: { login: 'id_two' },
+                current: true,
+                category: 'supporting',
+                own_observation: true,
+                taxon_change: { id: 147312, type: 'TaxonSwap' },
+                taxon: { id: 5085, rank: 'genus', is_active: false },
+                observation: null,
+              },
+              // Row 3: resolves from page observation.taxon 1579017 (preserving row.taxon.rank/is_active).
+              {
+                id: 940222577,
+                user: { login: 'id_three' },
+                current: true,
+                category: 'improving',
+                own_observation: null,
+                taxon_change: null,
+                taxon: { id: 1579017, rank: 'species', is_active: true },
+                observation: null,
+              },
+            ],
+          }),
+      },
+    ]);
+    http.install();
+    try {
+      const result = await newService().searchIdentifications(
+        { is_change: false, taxon_active: true },
+        { page: 1, per_page: 3 },
+        createMockContext(),
+      );
+      expect(http.calls).toHaveLength(1);
+      const params = Object.fromEntries(new URL(http.calls[0]!.request.url).searchParams);
+      expect(params).toMatchObject({ is_change: 'false', taxon_active: 'true' });
+
+      expect(result.identifications[0]).toMatchObject({
+        id: 940222575,
+        own_observation: false,
+        taxon_change: null,
+        taxon: {
+          id: 5085,
+          name: 'Accipiter',
+          common_name: 'True Accipiters',
+          iconic_taxon_name: 'Aves',
+          rank: 'genus',
+          is_active: true,
+        },
+        observation: {
+          id: 300001,
+          observed_on: '2026-08-01',
+          observer: 'obs_one',
+          place_guess: 'Seattle, WA',
+        },
+      });
+      // Row 2 keeps its own row.taxon.is_active (false) while pulling name from page embedded taxa.
+      expect(result.identifications[1]).toMatchObject({
+        id: 940222576,
+        own_observation: true,
+        taxon_change: { id: 147312, type: 'TaxonSwap' },
+        taxon: { id: 5085, name: 'Other Embedded Copy', rank: 'genus', is_active: false },
+      });
+      // Row 3 resolves from page observation.taxon 1579017.
+      expect(result.identifications[2]).toMatchObject({
+        id: 940222577,
+        own_observation: null,
+        taxon: {
+          id: 1579017,
+          name: 'Astur cooperii',
+          common_name: "Cooper's Hawk",
+          iconic_taxon_name: 'Aves',
+          rank: 'species',
+          is_active: true,
+        },
+      });
+    } finally {
+      http.restore();
+    }
+  });
+
+  it('uses /v1/taxa/{id} cache first, batches remaining IDs via supplemental /v1/taxa?id=...&is_active=any, and never writes into /v1/taxa/{id} keys', async () => {
+    const http = createFetchMock([
+      {
+        match: /\/v1\/identifications\?/,
+        respond: () =>
+          Response.json({
+            total_results: 4,
+            results: [
+              { id: 1, taxon: { id: 118970, rank: 'species', is_active: true }, observation: null },
+              { id: 2, taxon: { id: 5112, rank: 'species', is_active: false }, observation: null },
+              { id: 3, taxon: { id: 121519, rank: 'species', is_active: true }, observation: null },
+              // Duplicate uncached ID 5112 should be deduplicated in the batch query.
+              { id: 4, taxon: { id: 5112, rank: 'species', is_active: false }, observation: null },
+            ],
+          }),
+      },
+      {
+        match: /\/v1\/taxa\?/,
+        respond: () =>
+          Response.json({
+            total_results: 2,
+            results: [
+              {
+                id: 5112,
+                name: 'Accipiter cooperii',
+                rank: 'species',
+                preferred_common_name: "Cooper's Hawk",
+                iconic_taxon_name: 'Aves',
+                is_active: false,
+              },
+              {
+                id: 121519,
+                name: 'Bombus affinis',
+                rank: 'species',
+                preferred_common_name: 'Rusty-patched Bumble Bee',
+                iconic_taxon_name: 'Insecta',
+                is_active: true,
+              },
+            ],
+          }),
+      },
+    ]);
+    http.install();
+    try {
+      const ctx = createMockContext();
+      const keyFor = (id: number) =>
+        `inat/taxa/${Buffer.from(`https://api.inaturalist.org/v1/taxa/${id}`, 'utf8').toString('base64url')}`;
+      await ctx.state.set(keyFor(118970), {
+        results: [
+          {
+            id: 118970,
+            name: 'Bombus impatiens',
+            rank: 'species',
+            preferred_common_name: 'Common Eastern Bumble Bee',
+            iconic_taxon_name: 'Insecta',
+            is_active: true,
+          },
+        ],
+      });
+
+      const result = await newService().searchIdentifications({}, { page: 1, per_page: 4 }, ctx);
+      expect(http.calls).toHaveLength(2);
+      const batchUrl = new URL(http.calls[1]!.request.url);
+      expect(batchUrl.pathname).toBe('/v1/taxa');
+      expect(Object.fromEntries(batchUrl.searchParams)).toEqual({
+        id: '5112,121519',
+        is_active: 'any',
+        per_page: '2',
+      });
+
+      expect(result.identifications.map((r) => r.taxon?.name)).toEqual([
+        'Bombus impatiens',
+        'Accipiter cooperii',
+        'Bombus affinis',
+        'Accipiter cooperii',
+      ]);
+      // Partial batch records MUST NOT be written into single-taxon /v1/taxa/{id} profile cache keys.
+      expect(await ctx.state.get(keyFor(5112))).toBeNull();
+      expect(await ctx.state.get(keyFor(121519))).toBeNull();
+    } finally {
+      http.restore();
+    }
+  });
+
+  it('fails soft when Tier 2 skips on exhausted budget, and forwards is_change/taxon_active to identificationCategories', async () => {
+    const http = createFetchMock([
+      {
+        match: /\/v1\/identifications\?/,
+        respond: () =>
+          Response.json({
+            total_results: 1,
+            results: [
+              { id: 10, taxon: { id: 5112, rank: 'species', is_active: false }, observation: null },
+            ],
+          }),
+      },
+      {
+        match: /\/v1\/identifications\/categories\?/,
+        respond: () => Response.json({ results: [{ category: 'maverick', count: 5 }] }),
+      },
+    ]);
+    http.install();
+    try {
+      // Budget = 1: primary /v1/identifications succeeds; Tier 2 degrades cleanly without failing primary.
+      const tight = new INaturalistService({
+        userAgent: 'inaturalist-mcp-server/test',
+        minRequestIntervalMs: 0,
+        maxConcurrentRequests: 4,
+        dailyRequestBudget: 1,
+      });
+      const result = await tight.searchIdentifications(
+        {},
+        { page: 1, per_page: 1 },
+        createMockContext(),
+      );
+      expect(http.calls).toHaveLength(1);
+      expect(result.identifications[0]?.taxon).toEqual({
+        id: 5112,
+        name: null,
+        rank: 'species',
+        common_name: null,
+        iconic_taxon_name: null,
+        is_active: false,
+      });
+
+      const categories = await newService().identificationCategories(
+        { is_change: true, taxon_active: false },
+        createMockContext(),
+      );
+      expect(categories).toEqual([{ category: 'maverick', count: 5 }]);
+      const catParams = Object.fromEntries(new URL(http.calls[1]!.request.url).searchParams);
+      expect(catParams).toEqual({ is_change: 'true', taxon_active: 'false' });
+    } finally {
+      http.restore();
+    }
+  });
 });

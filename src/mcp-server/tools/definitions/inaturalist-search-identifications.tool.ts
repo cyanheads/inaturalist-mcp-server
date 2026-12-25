@@ -13,6 +13,7 @@ import {
   UPSTREAM_INT_MAX,
 } from '@/mcp-server/tools/observation-filters.js';
 import {
+  blockquote,
   inlineText,
   renderIdentification,
   SearchIdentificationSchema,
@@ -25,10 +26,10 @@ import { QUALITY_GRADES } from '@/services/inaturalist/vocabularies.js';
 const id = z.int().positive().max(UPSTREAM_INT_MAX).optional();
 const cap = LIMIT_CAPS.searchIdentifications;
 
-/** One row per proposal, including withdrawn proposals when current is false. */
+/** One row per proposal, including non-current proposals when current is false. */
 export const inaturalistSearchIdentifications = tool('inaturalist_search_identifications', {
   description:
-    'Search individual identifications in descending identification ID order. Filter the proposed taxon independently of the assigned observation taxon. Defaults to current proposals across all grades. Set current false for withdrawn proposals. For the whole thread pass observation.id to inaturalist_get_observation. For observations carrying multiple current, non-hidden proposals use ident_taxon_id on inaturalist_search_observations.',
+    'Search individual identifications in descending identification ID order. Filter the proposed taxon independently of the assigned observation taxon. Defaults to current proposals across all grades. Set current false for non-current proposals, which cover both withdrawals and proposals replaced after a taxon change; pair with taxon_active true to isolate withdrawals on active taxa, or filter taxon-change replacements with is_change. For the whole thread pass observation.id to inaturalist_get_observation. For observations carrying multiple current, non-hidden proposals use ident_taxon_id on inaturalist_search_observations.',
   annotations: { readOnlyHint: true, openWorldHint: true },
   input: z.object({
     taxon_id: id.describe(
@@ -44,7 +45,7 @@ export const inaturalistSearchIdentifications = tool('inaturalist_search_identif
       z
         .string()
         .trim()
-        .min(1)
+        .min(1, { message: 'Supply one identifier login, or omit user_login.' })
         .refine((value) => value !== 'any' && !value.includes(','), {
           message: 'Supply one identifier login, or omit user_login.',
         })
@@ -59,7 +60,19 @@ export const inaturalistSearchIdentifications = tool('inaturalist_search_identif
       .boolean()
       .default(true)
       .describe(
-        'True selects current identifications only. False selects withdrawn identifications only.',
+        'True selects current identifications only. False selects non-current identifications, covering both withdrawals and proposals replaced after a taxon change.',
+      ),
+    is_change: z
+      .boolean()
+      .optional()
+      .describe(
+        'True selects identifications generated automatically by a taxon change (such as a TaxonSwap or TaxonSplit), false excludes them. Omit for both.',
+      ),
+    taxon_active: z
+      .boolean()
+      .optional()
+      .describe(
+        'True selects proposals on currently active taxa only, false on retired taxa only. Omit for both.',
       ),
     own_observation: z
       .boolean()
@@ -136,7 +149,11 @@ export const inaturalistSearchIdentifications = tool('inaturalist_search_identif
   enrichment: {
     applied_filters: z
       .object({
-        current: z.boolean().describe('Current or withdrawn cohort.'),
+        current: z
+          .boolean()
+          .describe(
+            'True for current proposals, false for non-current proposals (withdrawals and taxon-change replacements).',
+          ),
         include_category_counts: z.boolean().describe('Whether category counts were requested.'),
         page: z.number().describe('Effective page, 1 for cursor calls.'),
         per_page: z.number().describe('Applied page size.'),
@@ -268,6 +285,10 @@ export const inaturalistSearchIdentifications = tool('inaturalist_search_identif
       cap: applied,
     });
     const notices = [notice, proposed, assigned?.replace('taxon_id', 'observation_taxon_id')];
+    if (result.identifications.some((entry) => entry.taxon !== null && entry.taxon.name === null))
+      notices.push(
+        'Some proposed taxon names could not be loaded; retry or pass taxon.id to inaturalist_get_taxon.',
+      );
     if (counts === null)
       notices.push('Category counts are unavailable. Retry with include_category_counts true.');
     if (!last)
@@ -308,14 +329,22 @@ export const inaturalistSearchIdentifications = tool('inaturalist_search_identif
     }
     for (const entry of result.identifications) {
       const obs = entry.observation;
-      lines.push(
-        '',
-        obs
-          ? `**Observation ${obs.id}** · assigned taxon: ${obs.taxon ? taxonLine(obs.taxon) : 'not recorded'} · grade: ${inlineText(obs.quality_grade ?? 'not recorded')}`
-          : 'Observation unavailable.',
-        '',
-        ...renderIdentification(entry),
-      );
+      lines.push('');
+      if (obs) {
+        lines.push(
+          `**Observation ${obs.id}** · assigned taxon: ${obs.taxon ? taxonLine(obs.taxon) : 'not recorded'} · grade: ${inlineText(obs.quality_grade ?? 'not recorded')} · observed: ${inlineText(obs.observed_on ?? 'date not recorded')} · observer: ${inlineText(obs.observer ?? 'login not published')}`,
+        );
+        if (obs.place_guess === null) {
+          lines.push('**Observer’s locality text:** none');
+        } else if (obs.place_guess === '') {
+          lines.push('**Observer’s locality text:** empty string');
+        } else {
+          lines.push('**Observer’s locality text:**', ...blockquote(obs.place_guess));
+        }
+      } else {
+        lines.push('Observation unavailable.');
+      }
+      lines.push('', ...renderIdentification(entry));
     }
     return [{ type: 'text', text: lines.join('\n') }];
   },

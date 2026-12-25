@@ -11,19 +11,27 @@ import fc from 'fast-check';
 import { describe, expect, it } from 'vitest';
 import { inaturalistObservationResource } from '@/mcp-server/resources/definitions/inaturalist-observation.resource.js';
 import { inaturalistGetObservation } from '@/mcp-server/tools/definitions/inaturalist-get-observation.tool.js';
+import { inaturalistSearchIdentifications } from '@/mcp-server/tools/definitions/inaturalist-search-identifications.tool.js';
 import { inaturalistSearchObservations } from '@/mcp-server/tools/definitions/inaturalist-search-observations.tool.js';
 import {
   blockquote,
+  IdentificationSchema,
+  IdentificationTaxonSchema,
   inlineText,
   licenceLabel,
+  ObservationFieldSchema,
   ObservationSchema,
+  renderIdentification,
   renderObservation,
   renderPhoto,
+  SearchIdentificationSchema,
   SearchObservationSchema,
+  TaxonSummarySchema,
 } from '@/mcp-server/tools/observation-record.js';
 import { projectObservation } from '@/services/inaturalist/projections.js';
 import {
   coordinate,
+  identificationTaxon,
   projectedAnnotation,
   projectedComment,
   projectedIdentification,
@@ -147,6 +155,7 @@ describe('search schema fragment', () => {
     expect(Object.keys(SearchObservationSchema.shape)).toEqual(
       expect.arrayContaining([
         'community_taxon_id',
+        'comments_count',
         'outlinks',
         'identifications_count',
         'agreements',
@@ -159,6 +168,22 @@ describe('search schema fragment', () => {
     );
   });
 
+  it('validates and describes comments_count on ObservationSchema and SearchObservationSchema', () => {
+    for (const schema of [ObservationSchema, SearchObservationSchema]) {
+      const field = schema.shape.comments_count;
+      expect(field.safeParse(0).success).toBe(true);
+      expect(field.safeParse(1400).success).toBe(true);
+      expect(field.safeParse(null).success).toBe(true);
+      expect(field.safeParse(-1).success).toBe(false);
+      expect(field.safeParse(1.5).success).toBe(false);
+      expect(field.safeParse(undefined).success).toBe(false);
+    }
+    const described = ObservationSchema.shape.comments_count.description ?? '';
+    expect(described).toContain('hidden');
+    expect(described).toContain('include: ["comments"]');
+    expect(described).toContain('inaturalist_get_observation');
+  });
+
   it('describes place_ids with exact candidate.id matching guidance for inaturalist_resolve_name', () => {
     const described = ObservationSchema.shape.place_ids.description ?? '';
     expect(described).toContain('place_ids');
@@ -167,14 +192,76 @@ describe('search schema fragment', () => {
     expect(described).toContain('id');
   });
 
-  it('passes MCP definition lint (format-parity and describe-on-fields) across observation tools and resource', () => {
+  it('passes MCP definition lint (format-parity and describe-on-fields) across observation and identification tools and resource', () => {
     const report = validateDefinitions({
-      tools: [inaturalistSearchObservations, inaturalistGetObservation],
+      tools: [
+        inaturalistSearchObservations,
+        inaturalistGetObservation,
+        inaturalistSearchIdentifications,
+      ],
       resources: [inaturalistObservationResource],
     });
     expect(report.errors).toEqual([]);
     expect(report.warnings).toEqual([]);
     expect(report.passed).toBe(true);
+  });
+
+  it('scopes is_active to IdentificationTaxonSchema and own_observation to SearchIdentificationSchema', () => {
+    expect(IdentificationTaxonSchema.shape).toHaveProperty('is_active');
+    expect(TaxonSummarySchema.shape).not.toHaveProperty('is_active');
+    expect(ObservationSchema.shape.taxon.unwrap().shape).not.toHaveProperty('is_active');
+    expect(SearchObservationSchema.shape.taxon.unwrap().shape).not.toHaveProperty('is_active');
+    expect(ObservationSchema.shape.community_taxon.unwrap().unwrap().shape).not.toHaveProperty(
+      'is_active',
+    );
+    expect(ObservationFieldSchema.shape.taxon.unwrap().shape).not.toHaveProperty('is_active');
+    expect(
+      SearchIdentificationSchema.shape.observation.unwrap().shape.taxon.unwrap().shape,
+    ).not.toHaveProperty('is_active');
+
+    expect(IdentificationSchema.shape).toHaveProperty('taxon_change');
+    expect(IdentificationSchema.shape).not.toHaveProperty('own_observation');
+    expect(SearchIdentificationSchema.shape).toHaveProperty('taxon_change');
+    expect(SearchIdentificationSchema.shape).toHaveProperty('own_observation');
+    expect(SearchIdentificationSchema.shape.observation.unwrap().shape).toHaveProperty(
+      'observed_on',
+    );
+    expect(SearchIdentificationSchema.shape.observation.unwrap().shape).toHaveProperty('observer');
+    expect(SearchIdentificationSchema.shape.observation.unwrap().shape).toHaveProperty(
+      'place_guess',
+    );
+  });
+
+  it('renders taxon_change, taxon.is_active, name unavailable, and search-only own_observation with literal escaping', () => {
+    const detailLine = renderIdentification(
+      projectedIdentification({
+        id: 558876055,
+        taxon: identificationTaxon({
+          id: 5112,
+          name: null,
+          common_name: null,
+          iconic_taxon_name: null,
+          is_active: false,
+        }),
+        taxon_change: { id: 147312, type: 'Taxon*Swap* <x>\n## Forged' },
+      }),
+    ).join('\n');
+    expect(detailLine.split(/\r\n|[\r\n]/).filter((l) => l.startsWith('## Forged'))).toEqual([]);
+    const detailText = markdownText(detailLine);
+    expect(detailText).toContain('name unavailable');
+    expect(detailText).not.toContain('name not recorded');
+    expect(detailText).toContain('inactive taxon (is_active: false)');
+    expect(detailText).toContain('Taxon*Swap* <x>\n## Forged #147312');
+    expect(detailText).not.toContain('own_observation');
+
+    const searchLine = renderIdentification({
+      ...projectedIdentification({ id: 9, taxon_change: null }),
+      own_observation: true,
+      observation: null,
+    }).join('\n');
+    expect(searchLine).toContain('taxon_change: none');
+    expect(searchLine).toContain('own_observation: true');
+    expect(searchLine).toContain('is_active: true');
   });
 });
 
@@ -429,46 +516,123 @@ describe('blockquote', () => {
 });
 
 describe('renderPhoto', () => {
-  it('renders the medium_url link, the licence, and the open-licence flag', () => {
+  it('renders both medium and square short links with licence and open flag on one line', () => {
+    const mediumUrl = 'https://static.inaturalist.org/photos/1/medium.jpg';
+    const squareUrl = 'https://static.inaturalist.org/photos/1/square.jpg';
     const lines = renderPhoto(
       projectedPhoto({
-        medium_url: 'https://static.inaturalist.org/photos/1/medium.jpg',
+        medium_url: mediumUrl,
+        square_url: squareUrl,
+        license_code: 'cc-by-nc',
         open: true,
       }),
       'Photo',
     );
-    expect(markdownText(lines[0]!)).toBe(
-      'Photo: https://static.inaturalist.org/photos/1/medium.jpg',
+    expect(lines).toHaveLength(2);
+    expect(lines[0]).toBe(
+      `**Photo:** [medium](<${mediumUrl}>) · [square](<${squareUrl}>) · cc-by-nc · open licence`,
     );
-    expect(markdownNodes(lines[0]!).find((node) => node.type === 'link')?.destination).toBe(
-      'https://static.inaturalist.org/photos/1/medium.jpg',
-    );
-    expect(lines.join('\n')).toContain('open licence');
+    expect(markdownText(lines[0]!)).toBe('Photo: medium · square · cc-by-nc · open licence');
+    const links = markdownNodes(lines[0]!).filter((node) => node.type === 'link');
+    expect(links.map((node) => node.destination)).toEqual([mediumUrl, squareUrl]);
+    expect(lines[0]!.split(mediumUrl)).toHaveLength(2);
+    expect(lines[0]!.split(squareUrl)).toHaveLength(2);
   });
 
-  it('falls back to square_url when no medium variant is present', () => {
+  it('renders both medium and square links even when medium_url equals square_url', () => {
+    const url = 'https://static.inaturalist.org/photos/1/square.jpg';
+    const lines = renderPhoto(projectedPhoto({ medium_url: url, square_url: url }), 'Photo');
+    expect(lines[0]).toBe(
+      `**Photo:** [medium](<${url}>) · [square](<${url}>) · All rights reserved · licence not open`,
+    );
+    expect(
+      markdownNodes(lines[0]!)
+        .filter((node) => node.type === 'link')
+        .map((node) => node.destination),
+    ).toEqual([url, url]);
+  });
+
+  it('renders square once as a short link when medium_url is absent', () => {
     // ProjectedPhoto's medium_url is optional, not nullable — a photo lacking
     // it simply omits the key, so build this fixture without the builder's
     // default rather than overriding it to undefined.
+    const squareUrl = 'https://static.inaturalist.org/photos/1/square.jpg';
     const noMediumVariant = {
-      square_url: 'https://static.inaturalist.org/photos/1/square.jpg',
+      square_url: squareUrl,
       attribution: '(c) Kelly Yeates, all rights reserved',
       license_code: null,
       open: false,
     };
     const lines = renderPhoto(noMediumVariant, 'Photo');
-    expect(markdownText(lines[0]!)).toBe(
-      'Photo: https://static.inaturalist.org/photos/1/square.jpg',
+    expect(lines[0]).toBe(
+      `**Photo:** [square](<${squareUrl}>) · All rights reserved · licence not open`,
     );
-    expect(markdownNodes(lines[0]!).find((node) => node.type === 'link')?.destination).toBe(
-      'https://static.inaturalist.org/photos/1/square.jpg',
+    expect(markdownText(lines[0]!)).toBe('Photo: square · All rights reserved · licence not open');
+    const links = markdownNodes(lines[0]!).filter((node) => node.type === 'link');
+    expect(links.map((node) => node.destination)).toEqual([squareUrl]);
+    expect(lines[0]!.split(squareUrl)).toHaveLength(2);
+  });
+
+  it('renders medium with square_url not published when square_url is null', () => {
+    const mediumUrl = 'https://static.inaturalist.org/photos/1/medium.jpg';
+    const lines = renderPhoto(projectedPhoto({ medium_url: mediumUrl, square_url: null }), 'Photo');
+    expect(lines[0]).toBe(
+      `**Photo:** [medium](<${mediumUrl}>) · square_url not published · All rights reserved · licence not open`,
     );
+    expect(
+      markdownNodes(lines[0]!)
+        .filter((node) => node.type === 'link')
+        .map((node) => node.destination),
+    ).toEqual([mediumUrl]);
+  });
+
+  it('renders no image URL published when both medium_url and square_url are absent', () => {
+    const lines = renderPhoto(
+      {
+        square_url: null,
+        attribution: null,
+        license_code: null,
+        open: false,
+      },
+      'Photo',
+    );
+    expect(lines[0]).toBe(
+      '**Photo:** no image URL published · All rights reserved · licence not open',
+    );
+    expect(markdownNodes(lines[0]!).filter((node) => node.type === 'link')).toEqual([]);
+  });
+
+  it('keeps unlinkable photo URLs as single-line literal label (url) text', () => {
+    const cases = [
+      {
+        medium_url: 'javascript:alert(1)',
+        square_url: 'data:image/png;base64,abc',
+        expectedSubstrings: ['medium (javascript:alert(1))', 'square (data:image/png;base64,abc)'],
+      },
+      {
+        medium_url: 'https://example.test/m.jpg\r\n## Forged',
+        square_url: 'https://example.test/s\u0000.jpg',
+        expectedSubstrings: [
+          'medium (https://example.test/m.jpg\r\n## Forged)',
+          'square (JSON string literal: "https://example.test/s\\u0000.jpg")',
+        ],
+      },
+    ];
+    for (const { medium_url, square_url, expectedSubstrings } of cases) {
+      const lines = renderPhoto(projectedPhoto({ medium_url, square_url }), 'Photo');
+      expect(lines[0]!.split(/\r\n|[\r\n]/)).toHaveLength(1);
+      expect(markdownNodes(lines[0]!).filter((node) => node.type === 'link')).toEqual([]);
+      const plain = markdownText(lines[0]!);
+      for (const expected of expectedSubstrings) {
+        expect(plain).toContain(expected);
+      }
+    }
   });
 
   it('renders a null licence as "All rights reserved" and the licence-not-open flag', () => {
     const lines = renderPhoto(projectedPhoto({ license_code: null, open: false }), 'Photo');
-    expect(lines[1]).toContain('All rights reserved');
-    expect(lines[1]).toContain('licence not open');
+    expect(lines[0]).toContain('All rights reserved');
+    expect(lines[0]).toContain('licence not open');
   });
 
   it('blockquotes the attribution verbatim, never shortening it', () => {
@@ -609,11 +773,43 @@ describe('renderObservation', () => {
     expect(lines.some((line) => line.includes('undecoded attribute'))).toBe(true);
   });
 
-  it('renders the Sounds sub-block with its licence, blockquoting attribution when present', () => {
-    const lines = renderObservation(projectedObservation({ sounds: [projectedSound()] }));
+  it('renders the Sounds sub-block with short audio links, licence, and blockquoted attribution', () => {
+    const url = 'https://static.inaturalist.org/sounds/2270432.m4a?1798207376';
+    const lines = renderObservation(
+      projectedObservation({
+        sounds: [
+          projectedSound({ url }),
+          projectedSound({ url: null, license_code: null, attribution: null }),
+          projectedSound({ url: 'javascript:alert(1)', attribution: null }),
+          projectedSound({ url: 'https://example.test/s\n## Forged', attribution: null }),
+        ],
+      }),
+    );
     expect(lines).toContain('### Sounds');
-    expect(lines.some((line) => line.includes('cc-by-nc'))).toBe(true);
+    const soundLine = lines.find((line) => line.includes(url)) ?? '';
+    expect(soundLine).toBe(`- [audio](<${url}>) — cc-by-nc`);
+    expect(soundLine.split(url)).toHaveLength(2);
+    expect(markdownText(soundLine)).toBe('audio — cc-by-nc');
+    expect(
+      markdownNodes(soundLine)
+        .filter((node) => node.type === 'link')
+        .map((node) => node.destination),
+    ).toEqual([url]);
+    expect(lines).toContain('- no audio URL published — All rights reserved');
+    const jsLine = lines.find((line) => line.includes('javascript:alert')) ?? '';
+    expect(markdownText(jsLine)).toBe('audio (javascript:alert(1)) — cc-by-nc');
+    expect(markdownNodes(jsLine).filter((node) => node.type === 'link')).toEqual([]);
+    const newlineLine = lines.find((line) => line.includes('https://example.test/s')) ?? '';
+    expect(newlineLine.split(/\r\n|[\r\n]/)).toHaveLength(1);
+    expect(markdownText(newlineLine)).toBe('audio (https://example.test/s\n## Forged) — cc-by-nc');
     expect(lines.some((line) => line.startsWith('> (c) fieldrecorder'))).toBe(true);
+  });
+
+  it('keeps the observation page URL labeled with its full URL', () => {
+    const url = 'https://www.inaturalist.org/observations/401617560';
+    const lines = renderObservation(projectedObservation({ url }));
+    const idLine = lines.find((line) => line.startsWith('**id** ')) ?? '';
+    expect(idLine).toContain(`[${url}](<${url}>)`);
   });
 
   it('renders the Identification thread with category, disagreement, and vision flags', () => {
@@ -705,6 +901,20 @@ describe('renderObservation', () => {
       '**Identifications:** 6 agreeing or disagreeing with the community taxon (6 agree · 0 disagree) — upstream’s tally, not the thread size · community_taxon_id 48662',
     );
   });
+
+  it.each([
+    [0, '**Comments:** 0'],
+    [2, '**Comments:** 2'],
+    [null, '**Comments:** not published'],
+  ] as const)(
+    'renders comments_count %s directly after the Identifications tally line',
+    (commentsCount, expected) => {
+      const lines = renderObservation(projectedObservation({ comments_count: commentsCount }));
+      const identIndex = lines.findIndex((line) => line.startsWith('**Identifications:**'));
+      expect(identIndex).toBeGreaterThan(-1);
+      expect(lines[identIndex + 1]).toBe(expected);
+    },
+  );
 
   it('describes identifications_count as agreements + disagreements, noting observer dissent in disagreements and identifications_total for thread size', () => {
     const described = ObservationSchema.shape.identifications_count.description ?? '';

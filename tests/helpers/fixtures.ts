@@ -9,6 +9,7 @@
 import type {
   ControlledTerm,
   Coordinate,
+  IdentificationTaxon,
   LeaderboardEntry,
   ObservedUsage,
   ProjectedAnnotation,
@@ -107,7 +108,8 @@ export function rawTaxon(overrides: Partial<RawTaxon> = {}): RawTaxon {
 export function rawIdentification(overrides: Partial<RawIdentification> = {}): RawIdentification {
   return {
     id: 1001,
-    taxon: rawTaxon(),
+    taxon: rawTaxon({ is_active: true }),
+    taxon_change: null,
     user: { login: 'identifier_one' },
     current: true,
     category: 'improving',
@@ -183,6 +185,7 @@ export function rawObservation(overrides: Partial<RawObservation> = {}): RawObse
     comments: [rawComment()],
     user: { login: 'observer_one' },
     identifications_count: 1,
+    comments_count: 1,
     num_identification_agreements: 1,
     num_identification_disagreements: 0,
     identification_disagreements_count: 0,
@@ -311,12 +314,23 @@ export function coordinate(overrides: Partial<Coordinate> = {}): Coordinate {
   return { lat: 47.6062, lng: -122.3321, accuracy_m: 15, ...overrides };
 }
 
+export function identificationTaxon(
+  overrides: Partial<IdentificationTaxon> = {},
+): IdentificationTaxon {
+  return {
+    ...taxonSummary(),
+    is_active: true,
+    ...overrides,
+  };
+}
+
 export function projectedIdentification(
   overrides: Partial<ProjectedIdentification> = {},
 ): ProjectedIdentification {
   return {
     id: 1001,
-    taxon: taxonSummary(),
+    taxon: identificationTaxon(),
+    taxon_change: null,
     by: 'identifier_one',
     current: true,
     category: 'improving',
@@ -367,6 +381,7 @@ export function projectedObservation(
     identifications_count: 1,
     agreements: 1,
     disagreements: 0,
+    comments_count: 1,
     community_taxon_id: 48662,
     outlinks: [{ source: 'GBIF', url: 'http://www.gbif.org/occurrence/5000000001' }],
     ...overrides,

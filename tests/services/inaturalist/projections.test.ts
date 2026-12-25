@@ -11,6 +11,7 @@ import {
   buildControlledTermIndex,
   decodeAnnotations,
   parseLocation,
+  projectAnnotationSeries,
   projectControlledTerm,
   projectObservation,
   projectObservedUsage,
@@ -488,6 +489,164 @@ describe('projectObservation', () => {
       { include: new Set(['identifications']) },
     );
     expect(observation.identifications?.[0]?.from_vision).toBe(true);
+  });
+
+  it('relays taxon_change and proposed taxon.is_active on identifications without altering observation or field taxa', () => {
+    const cooperRetired = rawTaxon({
+      id: 5112,
+      name: 'Accipiter cooperii',
+      preferred_common_name: "Cooper's Hawk",
+      iconic_taxon_name: 'Aves',
+      is_active: false,
+    });
+    const cooperCurrent = rawTaxon({
+      id: 1579017,
+      name: 'Astur cooperii',
+      preferred_common_name: "Cooper's Hawk",
+      iconic_taxon_name: 'Aves',
+      is_active: true,
+    });
+    const noActiveKey = rawTaxon({ id: 9001, name: 'Unflagged taxon' });
+    const observation = projectObservation(
+      rawObservation({
+        id: 249553734,
+        taxon: cooperCurrent,
+        community_taxon: cooperCurrent,
+        ofvs: [rawObservationField({ taxon: cooperCurrent })],
+        identifications: [
+          rawIdentification({
+            id: 558049093,
+            user: { login: 'krack' },
+            current: false,
+            category: 'maverick',
+            disagreement: null,
+            taxon: cooperRetired,
+            taxon_change: null,
+          }),
+          rawIdentification({
+            id: 558067180,
+            user: { login: 'mabrybiggs' },
+            current: true,
+            category: 'maverick',
+            disagreement: false,
+            taxon: cooperRetired,
+            taxon_change: null,
+          }),
+          rawIdentification({
+            id: 558876055,
+            user: { login: 'krack' },
+            current: true,
+            category: 'improving',
+            disagreement: true,
+            taxon: cooperCurrent,
+            taxon_change: { id: 147312, type: 'TaxonSwap' },
+          }),
+          rawIdentification({
+            id: 558966490,
+            user: { login: 'marlowe_karcher' },
+            current: true,
+            category: 'supporting',
+            disagreement: false,
+            taxon: noActiveKey,
+            taxon_change: { id: 147313 },
+          }),
+        ],
+      }),
+      { include: new Set(['identifications']), detail: true },
+    );
+
+    expect(observation.identifications).toMatchObject([
+      {
+        id: 558049093,
+        current: false,
+        category: 'maverick',
+        disagreement: null,
+        taxon_change: null,
+        taxon: { id: 5112, name: 'Accipiter cooperii', is_active: false },
+      },
+      {
+        id: 558067180,
+        current: true,
+        category: 'maverick',
+        disagreement: false,
+        taxon_change: null,
+        taxon: { id: 5112, name: 'Accipiter cooperii', is_active: false },
+      },
+      {
+        id: 558876055,
+        current: true,
+        category: 'improving',
+        disagreement: true,
+        taxon_change: { id: 147312, type: 'TaxonSwap' },
+        taxon: { id: 1579017, name: 'Astur cooperii', is_active: true },
+      },
+      {
+        id: 558966490,
+        taxon_change: { id: 147313, type: null },
+        taxon: { id: 9001, name: 'Unflagged taxon', is_active: null },
+      },
+    ]);
+    for (const ident of observation.identifications ?? []) {
+      expect(ident).not.toHaveProperty('own_observation');
+    }
+    expect(observation.taxon).not.toHaveProperty('is_active');
+    expect(observation.community_taxon).not.toHaveProperty('is_active');
+    expect(observation.observation_fields?.[0]?.taxon).not.toHaveProperty('is_active');
+  });
+
+  it('relays comments_count verbatim on search and detail records, and null when omitted', () => {
+    for (const detail of [false, true]) {
+      expect(
+        projectObservation(rawObservation({ comments_count: 0, comments: [] }), { detail })
+          .comments_count,
+      ).toBe(0);
+      expect(
+        projectObservation(
+          rawObservation({
+            id: 377073330,
+            comments_count: 3,
+            comments: [1, 2, 3].map((id) => rawComment({ id })),
+          }),
+          { detail },
+        ).comments_count,
+      ).toBe(3);
+      expect(
+        projectObservation(rawObservation({ comments_count: null }), { detail }).comments_count,
+      ).toBeNull();
+      const { comments_count: _omitted, ...withoutKey } = rawObservation({
+        comments: [rawComment()],
+      });
+      expect(projectObservation(withoutKey, { detail }).comments_count).toBeNull();
+      expect(projectObservation({ id: 2, comments: [] }, { detail }).comments_count).toBeNull();
+    }
+  });
+
+  it('preserves comments_count alongside comments_total, comments_shown, and comments_hidden when comments are paged', () => {
+    const observation = projectObservation(
+      rawObservation({
+        id: 5890862,
+        comments_count: 5,
+        comments: [
+          rawComment({ id: 10, hidden: true }),
+          rawComment({ id: 20, hidden: false }),
+          rawComment({ id: 30, hidden: true }),
+          rawComment({ id: 40, hidden: false }),
+          rawComment({ id: 50, hidden: false }),
+        ],
+      }),
+      {
+        include: new Set(['comments']),
+        detail: true,
+        arrayPage: { offset: 0, size: 2 },
+      },
+    );
+    expect(observation).toMatchObject({
+      comments_count: 5,
+      comments_total: 5,
+      comments_shown: 2,
+      comments_hidden: 2,
+    });
+    expect(observation.comments?.map((entry) => entry.id)).toEqual([10, 20]);
   });
 
   it('expands comments only when "comments" is included', () => {
@@ -1137,6 +1296,120 @@ describe('projectControlledTerm / projectObservedUsage', () => {
       value: null,
       term_value_id: null,
       count: 0,
+    });
+  });
+});
+
+describe('projectAnnotationSeries', () => {
+  it('projects a live popular_field_values row into twelve ascending monthly buckets', () => {
+    // Real Larva row from live capture 01-monarch-ohio-wild-rg.json
+    const row = projectAnnotationSeries({
+      count: 5762,
+      month_of_year: {
+        '1': 0,
+        '2': 0,
+        '3': 0,
+        '4': 6,
+        '5': 70,
+        '6': 445,
+        '7': 1537,
+        '8': 2345,
+        '9': 1293,
+        '10': 65,
+        '11': 1,
+        '12': 0,
+      },
+      controlled_attribute: { id: 1, label: 'Life Stage' },
+      controlled_value: { id: 6, label: 'Larva' },
+    });
+
+    expect(row).toEqual({
+      attribute: 'Life Stage',
+      term_id: 1,
+      value: 'Larva',
+      term_value_id: 6,
+      total: 5762,
+      buckets: [
+        { key: '1', count: 0 },
+        { key: '2', count: 0 },
+        { key: '3', count: 0 },
+        { key: '4', count: 6 },
+        { key: '5', count: 70 },
+        { key: '6', count: 445 },
+        { key: '7', count: 1537 },
+        { key: '8', count: 2345 },
+        { key: '9', count: 1293 },
+        { key: '10', count: 65 },
+        { key: '11', count: 1 },
+        { key: '12', count: 0 },
+      ],
+    });
+  });
+
+  it('preserves upstream count as total even when undated casual records push count above the 12-month sum', () => {
+    // Real Adult row from live capture 02-monarch-global.json (count 351,605 vs 12-month sum 351,187)
+    const row = projectAnnotationSeries({
+      count: 351_605,
+      month_of_year: {
+        '1': 6988,
+        '2': 7213,
+        '3': 11708,
+        '4': 14888,
+        '5': 15149,
+        '6': 18059,
+        '7': 60454,
+        '8': 70462,
+        '9': 62424,
+        '10': 52590,
+        '11': 21794,
+        '12': 9458,
+      },
+      controlled_attribute: { id: 1, label: 'Life Stage' },
+      controlled_value: { id: 2, label: 'Adult' },
+    });
+
+    expect(row.total).toBe(351_605);
+    expect(row.buckets.reduce((sum, b) => sum + b.count, 0)).toBe(351_187);
+  });
+
+  it('falls back to the 12-month sum when count is omitted, fills missing months with 0, and sorts keys 1..12', () => {
+    const row = projectAnnotationSeries({
+      month_of_year: { '12': 4, '3': 7, '1': 2 },
+      controlled_attribute: { id: 12, label: 'Flowers and Fruits' },
+      controlled_value: { id: 13, label: 'Flowers' },
+    });
+
+    expect(row.total).toBe(13);
+    expect(row.buckets.map((b) => b.key)).toEqual([
+      '1',
+      '2',
+      '3',
+      '4',
+      '5',
+      '6',
+      '7',
+      '8',
+      '9',
+      '10',
+      '11',
+      '12',
+    ]);
+    expect(row.buckets[0]).toEqual({ key: '1', count: 2 });
+    expect(row.buckets[1]).toEqual({ key: '2', count: 0 });
+    expect(row.buckets[2]).toEqual({ key: '3', count: 7 });
+    expect(row.buckets[11]).toEqual({ key: '12', count: 4 });
+  });
+
+  it('defaults missing labels/ids to null and missing month_of_year to twelve zero buckets', () => {
+    const row = projectAnnotationSeries({});
+
+    expect(row).toEqual({
+      attribute: null,
+      term_id: null,
+      value: null,
+      term_value_id: null,
+      total: 0,
+      buckets: Array.from({ length: 12 }, (_, i) => ({ key: String(i + 1), count: 0 })),
     });
   });
 });

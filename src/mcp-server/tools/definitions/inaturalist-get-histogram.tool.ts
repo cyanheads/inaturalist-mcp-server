@@ -24,6 +24,7 @@ import {
   resolveDateRange,
   resolveObserver,
 } from '@/mcp-server/tools/observation-filters.js';
+import { inlineText } from '@/mcp-server/tools/observation-record.js';
 import { taxonStatusNotice } from '@/mcp-server/tools/taxon-status-notice.js';
 import {
   getINaturalistService,
@@ -45,9 +46,47 @@ const { quality_grade, captive, term_id, term_value_id, iconic_taxa } = observat
 /** Bounds returned rows, not serialized bytes; wide explicit ranges can still exceed it. */
 const HISTOGRAM_BUCKET_CAP = 25_000;
 
+const AnnotationSeriesSchema = z
+  .object({
+    attribute: z
+      .string()
+      .nullable()
+      .describe('Annotation attribute label, e.g. "Life Stage"; null when omitted upstream.'),
+    term_id: z
+      .number()
+      .nullable()
+      .describe('Attribute id usable as term_id; null when omitted upstream.'),
+    value: z
+      .string()
+      .nullable()
+      .describe('Annotation value label, e.g. "Larva"; null when omitted upstream.'),
+    term_value_id: z
+      .number()
+      .nullable()
+      .describe('Value id usable as term_value_id alongside term_id; null when omitted upstream.'),
+    total: z
+      .number()
+      .describe(
+        'Upstream observation count for this annotation pair in the cohort; can exceed the 12-month bucket sum when undated casual records match, and can differ slightly from a single-value filtered histogram.',
+      ),
+    buckets: z
+      .array(
+        z
+          .object({
+            key: z.string().describe('Calendar month number, "1"…"12", in ascending order.'),
+            count: z
+              .number()
+              .describe('Observations carrying this annotation pair observed in that month.'),
+          })
+          .describe('One monthly bucket for this annotation pair.'),
+      )
+      .describe('Twelve monthly buckets ("1"…"12") in ascending month order.'),
+  })
+  .describe('Monthly phenology curve for one annotation attribute/value pair in the cohort.');
+
 export const inaturalistGetHistogram = tool('inaturalist_get_histogram', {
   description:
-    'Build a phenology histogram for a taxon in an area — which months, weeks, or years it is recorded in. The default month_of_year interval answers "when does this bloom or appear here" in twelve buckets; absolute intervals (year, month, week, day, hour) bucket real dates and disclose their window start. An area is given in exactly one form: place_id, the lat/lng/radius triple in kilometres, or a four-corner bounding box. Omit taxon_id to chart every taxon in the area. Narrow to one life stage or reproductive state with an annotation pair (term_id and term_value_id, e.g. Life Stage = Larva, or Flowers and Fruits = Flowers), or to broad groups with iconic_taxa. Defaults to research-grade, wild-only records and echoes those defaults back.',
+    'Build a phenology histogram for a taxon in an area — which months, weeks, or years it is recorded in. The default month_of_year interval answers "when does this bloom or appear here" in twelve buckets; set by_annotation: true with month_of_year and date_field "observed" to also chart monthly curves for every annotation value recorded in the cohort in one call. Absolute intervals (year, month, week, day, hour) bucket real dates and disclose their window start. An area is given in exactly one form: place_id, the lat/lng/radius triple in kilometres, or a four-corner bounding box. Omit taxon_id to chart every taxon in the area. Narrow to one life stage or reproductive state with an annotation pair (term_id and term_value_id, e.g. Life Stage = Larva, or Flowers and Fruits = Flowers), or to broad groups with iconic_taxa. Defaults to research-grade, wild-only records and echoes those defaults back.',
   annotations: { readOnlyHint: true, openWorldHint: true },
 
   input: z.object({
@@ -80,6 +119,12 @@ export const inaturalistGetHistogram = tool('inaturalist_get_histogram', {
     term_id,
     term_value_id,
     iconic_taxa,
+    by_annotation: z
+      .boolean()
+      .optional()
+      .describe(
+        'When true, also return monthly phenology curves (annotation_series) for every annotation attribute/value pair recorded in the cohort alongside the main histogram. Requires interval "month_of_year" and date_field "observed". Series counts come from upstream annotation aggregation and can differ slightly from a single-value filtered histogram.',
+      ),
     bucket_offset: z
       .number()
       .int()
@@ -118,6 +163,12 @@ export const inaturalistGetHistogram = tool('inaturalist_get_histogram', {
       .nullable()
       .describe(
         'Pass as bucket_offset with the same filters (and explicit d1 or created_d1 matching window_start when the start was generated) to fetch the next slice of buckets. Null when no buckets remain after this slice.',
+      ),
+    annotation_series: z
+      .array(AnnotationSeriesSchema)
+      .optional()
+      .describe(
+        'Monthly phenology curves for every annotation value recorded in the cohort, sorted descending by total. Present only when by_annotation is true (empty array when no annotated observations match). Unaffected by bucket_offset; series totals come from upstream annotation aggregation and can differ slightly from a single-value filtered histogram.',
       ),
   }),
 
@@ -210,6 +261,13 @@ export const inaturalistGetHistogram = tool('inaturalist_get_histogram', {
         'Pass term_id alongside term_value_id; list the valid attribute and value pairs with inaturalist_list_reference topic controlled_terms.',
     },
     {
+      reason: 'by_annotation_not_applicable',
+      code: JsonRpcErrorCode.ValidationError,
+      when: 'by_annotation is true while interval is not "month_of_year" or date_field is not "observed".',
+      recovery:
+        'Set interval to "month_of_year" and date_field to "observed" when requesting by_annotation, or omit by_annotation for other intervals and upload-date histograms.',
+    },
+    {
       reason: 'unknown_taxon_id',
       code: JsonRpcErrorCode.ValidationError,
       when: 'iNaturalist answered 422 because the taxon_id does not exist.',
@@ -250,7 +308,17 @@ export const inaturalistGetHistogram = tool('inaturalist_get_histogram', {
       throw ctx.fail('unpaired_annotation_value', annotation.message);
     }
 
-    const params: QueryParams & { interval: string } = {
+    if (
+      input.by_annotation === true &&
+      (input.interval !== 'month_of_year' || input.date_field !== 'observed')
+    ) {
+      throw ctx.fail(
+        'by_annotation_not_applicable',
+        `by_annotation requires interval "month_of_year" and date_field "observed" (got interval "${input.interval}" and date_field "${input.date_field}").`,
+      );
+    }
+
+    const cohortParams: QueryParams = {
       ...area.value,
       ...annotation.value,
       ...dates.value,
@@ -259,6 +327,9 @@ export const inaturalistGetHistogram = tool('inaturalist_get_histogram', {
       quality_grade: input.quality_grade,
       captive: input.captive,
       iconic_taxa: input.iconic_taxa,
+    };
+    const params: QueryParams & { interval: string } = {
+      ...cohortParams,
       interval: input.interval,
       date_field: input.date_field,
     };
@@ -290,10 +361,13 @@ export const inaturalistGetHistogram = tool('inaturalist_get_histogram', {
     });
 
     const service = getINaturalistService();
-    const allBuckets = await service.getHistogram(
-      windowStart !== undefined ? { ...params, [lowerField]: windowStart } : params,
-      ctx,
-    );
+    const [allBuckets, annotationSeries] = await Promise.all([
+      service.getHistogram(
+        windowStart !== undefined ? { ...params, [lowerField]: windowStart } : params,
+        ctx,
+      ),
+      input.by_annotation === true ? service.getAnnotationSeries(cohortParams, ctx) : undefined,
+    ]);
     const total = allBuckets.reduce((sum, bucket) => sum + bucket.count, 0);
     const sliceEnd = offset + HISTOGRAM_BUCKET_CAP;
     const buckets = allBuckets.slice(offset, sliceEnd);
@@ -377,6 +451,7 @@ export const inaturalistGetHistogram = tool('inaturalist_get_histogram', {
       buckets,
       total,
       next_bucket_offset: firstOmitted !== undefined ? sliceEnd : null,
+      ...(annotationSeries !== undefined ? { annotation_series: annotationSeries } : {}),
     };
   },
 
@@ -388,6 +463,25 @@ export const inaturalistGetHistogram = tool('inaturalist_get_histogram', {
       '|:--|--:|',
       ...result.buckets.map((bucket) => `| ${bucket.key} | ${bucket.count} |`),
     ];
+    if (result.annotation_series !== undefined) {
+      lines.push('', '### Annotation series');
+      if (result.annotation_series.length === 0) {
+        lines.push('No annotated observations were recorded for this cohort.');
+      } else {
+        for (const series of result.annotation_series) {
+          const attribute = inlineText(series.attribute ?? 'undecoded attribute');
+          const value = inlineText(series.value ?? 'undecoded value');
+          const termId = series.term_id ?? 'not published';
+          const valueId = series.term_value_id ?? 'not published';
+          const months = series.buckets
+            .map((bucket) => `${inlineText(bucket.key)}: ${bucket.count}`)
+            .join(', ');
+          lines.push(
+            `- ${attribute} = ${value} — total ${series.total} · term_id ${termId} · term_value_id ${valueId} · months: ${months}`,
+          );
+        }
+      }
+    }
     return [{ type: 'text', text: lines.join('\n') }];
   },
 });

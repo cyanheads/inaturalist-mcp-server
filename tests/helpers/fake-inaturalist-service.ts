@@ -109,6 +109,7 @@ export function createFakeService(): FakeINaturalistService {
     getObservedUsage: vi.fn(),
     autocompleteTaxa: vi.fn(),
     searchRecords: vi.fn(),
+    searchTaxaFallback: vi.fn(async () => ({ ok: true as const, total: 0, candidates: [] })),
     autocompletePlaces: vi.fn(),
     getPlaces: vi.fn(),
     nearbyPlaces: vi.fn(),
@@ -118,6 +119,7 @@ export function createFakeService(): FakeINaturalistService {
     getObservations: vi.fn(),
     getSpeciesCounts: vi.fn(),
     getHistogram: vi.fn(),
+    getAnnotationSeries: vi.fn(),
     getLeaderboard: vi.fn(),
     getSimilarSpecies: vi.fn(),
     getTaxonLifecycle: vi.fn(async () => ({ is_active: true })),
@@ -135,4 +137,5 @@ export function resetFakeService(fake: FakeINaturalistService): void {
   for (const fn of Object.values(fake)) fn.mockReset();
   fake.getTaxonLifecycle.mockResolvedValue({ is_active: true });
   fake.getControlledTermsSupplemental.mockResolvedValue([...DEFAULT_CONTROLLED_TERMS]);
+  fake.searchTaxaFallback.mockResolvedValue({ ok: true, total: 0, candidates: [] });
 }

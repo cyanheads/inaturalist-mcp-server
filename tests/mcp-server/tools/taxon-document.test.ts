@@ -123,17 +123,61 @@ describe('renderTaxonDocument — full record', () => {
     expect(text).toContain('place Canada');
   });
 
-  it('renders the photos section with the photo block and large_url', () => {
+  it('renders the photos section with short photo and large links', () => {
     const text = renderTaxonDocument(doc).join('\n');
+    const largeUrl = 'https://static.inaturalist.org/photos/1/large.jpg';
     expect(text).toContain('### Photos');
-    expect(markdownText(text)).toContain(
-      'large_url https://static.inaturalist.org/photos/1/large.jpg',
-    );
+    expect(text).toContain(`[large](<${largeUrl}>)`);
+    expect(text.split(largeUrl)).toHaveLength(2);
+    expect(markdownText(text)).toContain('Photo 1: medium · square · All rights reserved');
     expect(
       markdownNodes(text)
         .filter((node) => node.type === 'link')
         .map((node) => node.destination),
-    ).toContain('https://static.inaturalist.org/photos/1/large.jpg');
+    ).toContain(largeUrl);
+  });
+
+  it('keeps large_url not published when absent and literal text when unlinkable', () => {
+    const withoutLarge = projectedTaxonDocument({
+      photos: [
+        {
+          square_url: 'https://static.inaturalist.org/photos/1/square.jpg',
+          medium_url: 'https://static.inaturalist.org/photos/1/medium.jpg',
+          attribution: null,
+          license_code: null,
+          open: false,
+        },
+      ],
+    });
+    expect(renderTaxonDocument(withoutLarge)).toContain('large_url not published');
+
+    const unlinkable = projectedTaxonDocument({
+      photos: [
+        {
+          square_url: 'https://static.inaturalist.org/photos/1/square.jpg',
+          medium_url: 'https://static.inaturalist.org/photos/1/medium.jpg',
+          large_url: 'javascript:alert(1)',
+          attribution: null,
+          license_code: null,
+          open: false,
+        },
+        {
+          square_url: 'https://static.inaturalist.org/photos/2/square.jpg',
+          medium_url: 'https://static.inaturalist.org/photos/2/medium.jpg',
+          large_url: 'https://example.test/large\r\n## Forged',
+          attribution: null,
+          license_code: null,
+          open: false,
+        },
+      ],
+    });
+    const lines = renderTaxonDocument(unlinkable);
+    const jsLine = lines.find((line) => line.includes('javascript:alert')) ?? '';
+    expect(markdownText(jsLine)).toBe('large (javascript:alert(1))');
+    expect(markdownNodes(jsLine).filter((node) => node.type === 'link')).toEqual([]);
+    const newlineLine = lines.find((line) => line.includes('https://example.test/large')) ?? '';
+    expect(newlineLine.split(/\r\n|[\r\n]/)).toHaveLength(1);
+    expect(markdownText(newlineLine)).toBe('large (https://example.test/large\r\n## Forged)');
   });
 
   it('renders the encyclopedia section as a blockquote plus the wikipedia_url', () => {
@@ -493,5 +537,65 @@ describe('line breaks in taxon text cannot forge markdown structure', () => {
     const lines = renderTaxonDocument(doc);
     expect(markdownText(lines.join('\n'))).toContain(`A butterfly.\r${FORGERY}`);
     expect(forgedLines(lines)).toEqual([]);
+  });
+});
+
+describe('renderTaxonDocument — children paging metadata', () => {
+  it('renders children_total, shown count, and next_children_offset when provided', () => {
+    const doc = projectedTaxonDocument();
+    const text = renderTaxonDocument({
+      ...doc,
+      children_total: 1341,
+      next_children_offset: 20,
+    }).join('\n');
+    expect(text).toContain('### Children');
+    expect(text).toContain('children_total 1341 · shown 1 · next_children_offset 20');
+    expect(text).toContain('taxon_id 100');
+  });
+
+  it('renders next_children_offset null on the final page', () => {
+    const doc = projectedTaxonDocument();
+    const text = renderTaxonDocument({
+      ...doc,
+      children_total: 1,
+      next_children_offset: null,
+    }).join('\n');
+    expect(text).toContain('children_total 1 · shown 1 · next_children_offset null');
+  });
+
+  it('keeps _No child taxa published._ when children_total is 0', () => {
+    const doc = projectedTaxonDocument({ children: [] });
+    const text = renderTaxonDocument({
+      ...doc,
+      children_total: 0,
+      next_children_offset: null,
+    }).join('\n');
+    expect(text).toContain('children_total 0 · shown 0 · next_children_offset null');
+    expect(text).toContain('_No child taxa published._');
+  });
+
+  it.each([
+    [1341, '1341 published child taxa'],
+    [1, '1 published child taxon'],
+  ] as const)(
+    'renders a past-end indicator instead of _No child taxa published._ when children is empty and children_total is %i',
+    (total, expectedPhrase) => {
+      const doc = projectedTaxonDocument({ children: [] });
+      const text = renderTaxonDocument({
+        ...doc,
+        children_total: total,
+        next_children_offset: null,
+      }).join('\n');
+      expect(text).toContain(`children_total ${total} · shown 0 · next_children_offset null`);
+      expect(text).toContain(
+        `_No children in this slice (children_offset is past the end of ${expectedPhrase})._`,
+      );
+      expect(text).not.toContain('_No child taxa published._');
+    },
+  );
+
+  it('keeps TaxonDocumentSchema free of tool-only children paging fields', () => {
+    expect('children_total' in TaxonDocumentSchema.shape).toBe(false);
+    expect('next_children_offset' in TaxonDocumentSchema.shape).toBe(false);
   });
 });

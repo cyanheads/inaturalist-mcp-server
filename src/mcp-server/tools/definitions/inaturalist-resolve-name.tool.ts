@@ -47,14 +47,14 @@ const NO_ALPHANUMERIC_MATCH =
 
 function nameLimit(input: { type: string; page?: number | undefined; q: string }) {
   if (input.type !== 'taxon') return LIMIT_CAPS.recordSearch;
-  return input.page === undefined || isNumericTaxonQuery(input.q)
+  return input.page === undefined || isNumericTaxonQuery(input.q.trim())
     ? LIMIT_CAPS.taxonAutocomplete
     : LIMIT_CAPS.taxonBrowse;
 }
 
 export const inaturalistResolveName = tool('inaturalist_resolve_name', {
   description:
-    'Resolve organism, place, project, or observer names to identifiers. Taxon lookup matches word starts within a name, not only its beginning; other types use cross-kind search with limited spelling tolerance. Without page, candidates retain relevance order. Explicit taxon pages browse name matches in ascending taxon-ID order; this can differ from autocomplete matching across languages. A miss returns found false with recovery guidance.',
+    'Resolve organism, place, project, or observer names to identifiers. Taxon lookup matches word starts within a name, not only its beginning, and retries unpaged alphanumeric text misses via broader taxon search; other types use cross-kind search with limited spelling tolerance. Without page, candidates retain relevance order. Explicit taxon pages browse name matches in ascending taxon-ID order; this can differ from autocomplete matching across languages. A miss returns found false with recovery guidance.',
   annotations: { readOnlyHint: true, openWorldHint: true },
 
   input: z
@@ -64,12 +64,12 @@ export const inaturalistResolveName = tool('inaturalist_resolve_name', {
         .min(1)
         .max(100)
         .describe(
-          'The name to resolve. Taxon queries match word starts within a name or an exact numeric taxon id; other types match record text with limited spelling tolerance.',
+          'The name to resolve (leading and trailing whitespace is ignored). Taxon queries match word starts within a name, fall back to broader taxon search on unpaged alphanumeric text misses, or match an exact numeric taxon id; other types match record text with limited spelling tolerance.',
         ),
       type: blankAsUnset(
         z.enum(['taxon', 'place', 'project', 'user', 'any']).default('taxon'),
       ).describe(
-        'Which kind of record to resolve. "taxon" uses autocomplete unless an explicit page browses name matches in taxon-ID order; numeric taxon IDs always use autocomplete. Other types use scored cross-kind search, and "any" searches all kinds. For place geometry and containment, use inaturalist_find_places.',
+        'Which kind of record to resolve. "taxon" uses autocomplete (falling back to scored broader taxon search on unpaged alphanumeric text misses) unless an explicit page browses name matches in taxon-ID order; numeric taxon IDs always use autocomplete. Other types use scored cross-kind search, and "any" searches all kinds. For place geometry and containment, use inaturalist_find_places.',
       ),
       rank: blankAsUnset(z.enum(RANKS).optional()).describe(
         'Restrict taxon candidates to one rank. Honoured only on type "taxon" — the cross-kind search has no rank filter.',
@@ -157,7 +157,7 @@ export const inaturalistResolveName = tool('inaturalist_resolve_name', {
               .number()
               .optional()
               .describe(
-                'Relevance score, on the cross-kind search only. No fixed range — meaningful only relative to other candidates in this response, which are already sorted best match first.',
+                'Relevance score, on cross-kind search and broader taxon fallback only. No fixed range — meaningful only relative to other candidates in this response, which are already sorted best match first.',
               ),
             observations_count: z
               .number()
@@ -181,10 +181,15 @@ export const inaturalistResolveName = tool('inaturalist_resolve_name', {
   }),
 
   enrichment: {
-    notice: z.string().optional().describe('Composed clamp, continuation, or empty-page guidance.'),
+    notice: z
+      .string()
+      .optional()
+      .describe('Composed clamp, continuation, empty-page, or broader-search fallback guidance.'),
     totalCount: z
       .number()
-      .describe('Total candidates upstream matched, before the limit was applied.'),
+      .describe(
+        'Total candidates matched before the limit was applied (when a ranked broader taxon fallback exceeds 100 upstream hits, the verified count within the top 100).',
+      ),
     truncated: z
       .boolean()
       .describe('True when further matching candidates remain beyond this slice.'),
@@ -229,35 +234,39 @@ export const inaturalistResolveName = tool('inaturalist_resolve_name', {
     if (input.rank !== undefined && input.type !== 'taxon') {
       throw ctx.fail('rank_not_applicable', `rank does not apply to type "${input.type}".`);
     }
-    if (input.q.trim() === '') {
+    const trimmedQ = input.q.trim();
+    if (trimmedQ === '') {
       throw ctx.fail('blank_query', 'q must contain at least one non-whitespace character.');
+    }
+
+    const cap = nameLimit(input);
+    const appliedPreview = Math.min(input.limit, cap);
+    const lastPage = Math.floor(RESULT_WINDOW / appliedPreview);
+    if (input.page !== undefined && input.page > lastPage) {
+      throw ctx.fail('result_window_exceeded', 'page × applied limit must not exceed 10,000.');
     }
 
     const { applied: limit, notice } = applyLimit(
       input.limit,
-      nameLimit(input),
+      cap,
       ctx,
       'inaturalist_resolve_name',
       'limit',
     );
-    const lastPage = Math.floor(RESULT_WINDOW / limit);
-    if (input.page !== undefined && input.page > lastPage) {
-      throw ctx.fail('result_window_exceeded', 'page × applied limit must not exceed 10,000.');
-    }
     ctx.log.info('Resolving a name', { type: input.type, limit });
     const service = getINaturalistService();
 
     const page = input.page === undefined ? {} : { page: input.page };
     const result =
       input.type === 'taxon'
-        ? await service.autocompleteTaxa({ q: input.q, rank: input.rank, limit, ...page }, ctx)
+        ? await service.autocompleteTaxa({ q: trimmedQ, rank: input.rank, limit, ...page }, ctx)
         : await service.searchRecords(
-            { q: input.q, sources: SOURCES[input.type], limit, ...page },
+            { q: trimmedQ, sources: SOURCES[input.type], limit, ...page },
             ctx,
           );
 
     /** Autocomplete can include related taxa past its per_page. A numeric ID has one result at most. */
-    const numeric = input.type === 'taxon' && isNumericTaxonQuery(input.q);
+    const numeric = input.type === 'taxon' && isNumericTaxonQuery(trimmedQ);
     const currentPage = input.page ?? 1;
     const size = numeric ? 1 : limit;
     const matchedSingleton = numeric
@@ -271,12 +280,86 @@ export const inaturalistResolveName = tool('inaturalist_resolve_name', {
         : matchedSingleton
       : result.candidates.slice(0, size);
     const total = numeric ? matchedSingleton.length : result.total;
+
+    if (
+      candidates.length === 0 &&
+      input.type === 'taxon' &&
+      input.page === undefined &&
+      !numeric &&
+      HAS_ALPHANUMERIC.test(trimmedQ)
+    ) {
+      const fallback = await service.searchTaxaFallback(trimmedQ, ctx);
+      if (!fallback.ok) {
+        ctx.enrich.total(0);
+        ctx.enrich({ truncated: false, shown: 0, cap: limit });
+        ctx.enrich.notice(
+          [notice, 'Broader taxon search fallback was unavailable; only autocomplete was checked.']
+            .filter(Boolean)
+            .join(' '),
+        );
+        return {
+          found: false,
+          candidates: [],
+          guidance: input.rank === undefined ? NO_TAXON_MATCH : NO_TAXON_MATCH_AT_RANK,
+        };
+      }
+
+      const filtered =
+        input.rank === undefined
+          ? fallback.candidates
+          : fallback.candidates.filter((candidate) => candidate.rank === input.rank);
+      const fallbackCandidates = filtered.slice(0, limit);
+      const rankCeilingNotice =
+        input.rank !== undefined && fallback.total > LIMIT_CAPS.recordSearch
+          ? `Only the top ${LIMIT_CAPS.recordSearch} of ${fallback.total} broader matches were checked for rank "${input.rank}".`
+          : undefined;
+
+      if (fallbackCandidates.length > 0) {
+        const fallbackTotal =
+          input.rank === undefined ? Math.max(fallback.total, filtered.length) : filtered.length;
+        const fallbackTruncated =
+          rankCeilingNotice !== undefined || fallbackCandidates.length < fallbackTotal;
+        ctx.enrich.total(fallbackTotal);
+        ctx.enrich({
+          truncated: fallbackTruncated,
+          shown: fallbackCandidates.length,
+          cap: limit,
+        });
+        const fallbackNotices = [
+          notice,
+          'Autocomplete found no match; these candidates came from iNaturalist’s broader name search — check them before using an id.',
+          rankCeilingNotice,
+          fallbackTruncated
+            ? input.rank === undefined
+              ? 'More broader matches remain; narrow q or add rank to refine.'
+              : 'More broader matches remain; narrow q to refine.'
+            : undefined,
+        ]
+          .filter(Boolean)
+          .join(' ');
+        ctx.enrich.notice(fallbackNotices);
+        return { found: true, candidates: fallbackCandidates };
+      }
+
+      ctx.enrich.total(0);
+      ctx.enrich({ truncated: false, shown: 0, cap: limit });
+      if (notice || rankCeilingNotice) {
+        ctx.enrich.notice([notice, rankCeilingNotice].filter(Boolean).join(' '));
+      }
+      return {
+        found: false,
+        candidates: [],
+        guidance: input.rank === undefined ? NO_TAXON_MATCH : NO_TAXON_MATCH_AT_RANK,
+      };
+    }
+
+    const emptyPage = candidates.length === 0 && total > 0 && input.page !== undefined;
+
     ctx.enrich.total(total);
     const offset = (currentPage - 1) * size;
     const truncated = candidates.length > 0 && offset + candidates.length < total;
     ctx.enrich({ truncated, shown: candidates.length, cap: limit });
 
-    const emptyPage = candidates.length === 0 && total > 0 && input.page !== undefined;
     let recovery: string | undefined;
     if (emptyPage) {
       recovery = numeric
@@ -302,7 +385,7 @@ export const inaturalistResolveName = tool('inaturalist_resolve_name', {
     if (notice || recovery) ctx.enrich.notice([notice, recovery].filter(Boolean).join(' '));
     if (candidates.length > 0 || emptyPage) return { found: true, candidates };
 
-    const guidance = !HAS_ALPHANUMERIC.test(input.q)
+    const guidance = !HAS_ALPHANUMERIC.test(trimmedQ)
       ? NO_ALPHANUMERIC_MATCH
       : input.type === 'any'
         ? NO_ANY_MATCH
