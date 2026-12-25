@@ -2,6 +2,10 @@
 
 All notable changes to this project. Each entry links to its full per-version file in [changelog/](changelog/).
 
+## [0.6.0](changelog/0.6.x/0.6.0.md) — 2026-12-25 · ⚠️ Breaking
+
+Add annotation phenology curves, taxon children paging, broader taxon fallback, identification context, and strict user-filter validation.
+
 ## [0.5.0](changelog/0.5.x/0.5.0.md) — 2026-12-19
 
 Search current and withdrawn identifications and filter contributor rankings by annotation, month and captive status.

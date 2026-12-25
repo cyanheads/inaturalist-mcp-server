@@ -1,6 +1,6 @@
 # inaturalist-mcp-server - Directory Structure
 
-Generated on: 2026-12-20 02:24:52
+Generated on: 2026-12-25 15:32:35
 
 ```text
 inaturalist-mcp-server/
@@ -29,6 +29,7 @@ inaturalist-mcp-server/
 │   ├── 0.3.x/
 │   ├── 0.4.x/
 │   ├── 0.5.x/
+│   ├── 0.6.x/
 │   └── template.md
 ├── docs/
 │   └── design.md
