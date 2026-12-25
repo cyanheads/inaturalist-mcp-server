@@ -799,7 +799,8 @@ describe('renderObservation', () => {
     const jsLine = lines.find((line) => line.includes('javascript:alert')) ?? '';
     expect(markdownText(jsLine)).toBe('audio (javascript:alert(1)) — cc-by-nc');
     expect(markdownNodes(jsLine).filter((node) => node.type === 'link')).toEqual([]);
-    const newlineLine = lines.find((line) => line.includes('https://example.test/s')) ?? '';
+    const newlineLine =
+      lines.find((line) => line.startsWith('- audio (') && line.includes('Forged')) ?? '';
     expect(newlineLine.split(/\r\n|[\r\n]/)).toHaveLength(1);
     expect(markdownText(newlineLine)).toBe('audio (https://example.test/s\n## Forged) — cc-by-nc');
     expect(lines.some((line) => line.startsWith('> (c) fieldrecorder'))).toBe(true);

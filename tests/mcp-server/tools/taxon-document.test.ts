@@ -175,7 +175,8 @@ describe('renderTaxonDocument — full record', () => {
     const jsLine = lines.find((line) => line.includes('javascript:alert')) ?? '';
     expect(markdownText(jsLine)).toBe('large (javascript:alert(1))');
     expect(markdownNodes(jsLine).filter((node) => node.type === 'link')).toEqual([]);
-    const newlineLine = lines.find((line) => line.includes('https://example.test/large')) ?? '';
+    const newlineLine =
+      lines.find((line) => line.startsWith('large (') && line.includes('Forged')) ?? '';
     expect(newlineLine.split(/\r\n|[\r\n]/)).toHaveLength(1);
     expect(markdownText(newlineLine)).toBe('large (https://example.test/large\r\n## Forged)');
   });
