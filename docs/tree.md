@@ -1,6 +1,6 @@
 # inaturalist-mcp-server - Directory Structure
 
-Generated on: 2026-12-25 15:32:35
+Generated on: 2026-12-28 16:43:52
 
 ```text
 inaturalist-mcp-server/
@@ -137,7 +137,6 @@ inaturalist-mcp-server/
 │   ├── lint-mcp.ts
 │   ├── lint-packaging.ts
 │   ├── list-skills.ts
-│   ├── prune-musl-packages.ts
 │   ├── release-github.ts
 │   └── tree.ts
 ├── skills/
@@ -164,14 +163,23 @@ inaturalist-mcp-server/
 │   │       │   ├── inaturalist-resolve-name.tool.ts
 │   │       │   ├── inaturalist-search-identifications.tool.ts
 │   │       │   └── inaturalist-search-observations.tool.ts
+│   │       ├── establishment.ts
 │   │       ├── limit-policy.ts
+│   │       ├── name-preferences.ts
+│   │       ├── name-suggestions.ts
+│   │       ├── observation-exclusions.ts
 │   │       ├── observation-filters.ts
 │   │       ├── observation-record.ts
+│   │       ├── place-name-recovery.ts
+│   │       ├── scientific-name.ts
 │   │       ├── taxon-document.ts
 │   │       └── taxon-status-notice.ts
 │   ├── services/
 │   │   └── inaturalist/
+│   │       ├── group-counts.ts
 │   │       ├── inaturalist-service.ts
+│   │       ├── project-candidate.ts
+│   │       ├── project-description.ts
 │   │       ├── projections.ts
 │   │       ├── types.ts
 │   │       └── vocabularies.ts
@@ -203,7 +211,10 @@ inaturalist-mcp-server/
 │   │       │   ├── inaturalist-list-reference.tool.test.ts
 │   │       │   ├── inaturalist-resolve-name.tool.test.ts
 │   │       │   ├── inaturalist-search-identifications.tool.test.ts
-│   │       │   └── inaturalist-search-observations.tool.test.ts
+│   │       │   ├── inaturalist-search-observations.tool.test.ts
+│   │       │   └── name-recovery.test.ts
+│   │       ├── name-normalization.test.ts
+│   │       ├── observation-aggregates.test.ts
 │   │       ├── observation-filters.test.ts
 │   │       ├── observation-record.test.ts
 │   │       ├── place-and-leaderboard-queries.test.ts
@@ -211,6 +222,7 @@ inaturalist-mcp-server/
 │   │       ├── query-contracts.test.ts
 │   │       ├── ranking-limits.test.ts
 │   │       ├── taxon-document.test.ts
+│   │       ├── taxon-preferences.test.ts
 │   │       ├── taxon-status.test.ts
 │   │       └── window-recovery.test.ts
 │   ├── scripts/
