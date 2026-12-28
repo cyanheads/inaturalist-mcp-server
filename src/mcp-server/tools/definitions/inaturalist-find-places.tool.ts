@@ -21,6 +21,7 @@ import {
   UPSTREAM_INT_MAX,
 } from '@/mcp-server/tools/observation-filters.js';
 import { inlineText } from '@/mcp-server/tools/observation-record.js';
+import { PLACE_MISS, recoverPlaceName } from '@/mcp-server/tools/place-name-recovery.js';
 import { getINaturalistService } from '@/services/inaturalist/inaturalist-service.js';
 import type { BoundingBox } from '@/services/inaturalist/types.js';
 
@@ -81,7 +82,7 @@ type PlaceOutput = z.infer<typeof PlaceSchema>;
 
 export const inaturalistFindPlaces = tool('inaturalist_find_places', {
   description:
-    'Choose one way to find places. Pass place_id to look up public containing IDs from observations, q to match a display-name prefix or all analyzed query terms within it, or all four of nelat, nelng, swlat and swlng for a map area. Each result carries its bounding box, place type, and containment chain. Name and area searches serve at most 20 places per list.',
+    'Choose one way to find places. Pass place_id to look up public containing IDs from observations, q to match a display-name prefix or all analyzed query terms within it, or all four of nelat, nelng, swlat and swlng for a map area. US and Canadian names can also match postal codes like OH or ON. Each result carries its bounding box, place type, and containment chain. Name and area searches serve at most 20 places per list.',
   annotations: { readOnlyHint: true, openWorldHint: true },
 
   input: z.object({
@@ -94,7 +95,7 @@ export const inaturalistFindPlaces = tool('inaturalist_find_places', {
         `Submit 1 to ${submittedMax} IDs alone. The first ${LIMIT_CAPS.placeBatch} distinct IDs are attempted in order. per_page does not apply.`,
       ),
     q: blankAsUnset(z.string().min(1).max(100).optional()).describe(
-      'Place text to search. Matches the beginning of the display name or all analyzed query terms within it. Try whole words or the beginning of the official name. Mutually exclusive with the bounding box.',
+      'Place text to search. Matches the beginning of the display name or all analyzed query terms within it. Spell out a US or Canadian region after a comma for additional matches using postal codes. Mutually exclusive with the bounding box.',
     ),
     nelat: z
       .number()
@@ -157,7 +158,7 @@ export const inaturalistFindPlaces = tool('inaturalist_find_places', {
     totalCount: z
       .number()
       .describe(
-        'Distinct requested IDs, all name matches, or the returned standard plus community places on map queries.',
+        'Distinct requested IDs, name matches (verified distinct rows for merged searches), or the returned standard plus community places on map queries.',
       ),
     truncated: z
       .boolean()
@@ -274,7 +275,17 @@ export const inaturalistFindPlaces = tool('inaturalist_find_places', {
 
     if (target.kind === 'name') {
       ctx.log.info('Resolving a place name');
-      const { total, places } = await service.autocompletePlaces(target.q, perPage, ctx);
+      const original = await service.autocompletePlaces(target.q, perPage, ctx);
+      const { total, rows, incomplete, notice } = await recoverPlaceName(
+        target.q,
+        { rows: original.places, total: original.total },
+        service,
+        ctx,
+        (place) => place,
+      );
+      const places = rows.slice(0, perPage);
+      const nameNotice = (message?: string) =>
+        [clampNotice, notice, message].filter(Boolean).join(' ');
       ctx.enrich.total(total);
       // The baseline disclosure rides every path — the enrichment block declares
       // these three as required, and `ctx.enrich.truncated` below overwrites them
@@ -282,23 +293,23 @@ export const inaturalistFindPlaces = tool('inaturalist_find_places', {
       ctx.enrich({ truncated: false, shown: places.length, cap: perPage });
       if (places.length === 0) {
         ctx.enrich.notice(
-          withClamp(
+          nameNotice(
             HAS_ALPHANUMERIC.test(target.q)
-              ? 'No place matched that text. Try whole words or the beginning of the official display name, or pass a bounding box to list places covering a map area.'
+              ? `No place matched that text. Try whole words or the beginning of the official display name, or pass a bounding box to list places covering a map area. ${PLACE_MISS}`
               : 'q contains no letters or numbers to match. Pass a place name containing letters or digits, or omit q and pass a four-corner bounding box (nelat, nelng, swlat, swlng) to list places covering a map area.',
           ),
         );
-      } else if (total > places.length) {
+      } else if (incomplete || total > places.length) {
         ctx.enrich.truncated({
           shown: places.length,
           cap: perPage,
-          guidance: withClamp(
+          guidance: nameNotice(
             perPage < PER_PAGE_MAX
-              ? `More places match. Raise per_page (max ${PER_PAGE_MAX}), or add a word to narrow the query. Upstream publishes no paging.`
-              : 'More places match, but upstream serves at most 20 and publishes no paging. Add a word to narrow the query, or pass a bounding box to explore a map area.',
+              ? `More places may match. Raise per_page (max ${PER_PAGE_MAX}), or add a word to narrow the query. Upstream publishes no paging.`
+              : 'More places may match, but upstream serves at most 20 and publishes no paging. Add a word to narrow the query, or pass a bounding box to explore a map area.',
           ),
         });
-      } else if (clampNotice) ctx.enrich.notice(clampNotice);
+      } else if (notice || clampNotice) ctx.enrich.notice(nameNotice());
       return { places };
     }
 

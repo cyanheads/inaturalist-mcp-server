@@ -154,6 +154,50 @@ export const TaxonDocumentSchema = z.object({
 
 export type TaxonDocumentOutput = z.infer<typeof TaxonDocumentSchema>;
 
+/** Only a tool call can request a name list or an establishment place. */
+export const taxonExtras = {
+  names: z
+    .array(
+      z
+        .object({
+          name: z.string().nullable().describe('Name as published.'),
+          locale: z
+            .string()
+            .nullable()
+            .describe('Locale code, including und for an undetermined language.'),
+          lexicon: z
+            .string()
+            .nullable()
+            .describe('Name list, including scientific-names for scientific names.'),
+          is_valid: z
+            .boolean()
+            .nullable()
+            .describe(
+              'False for an unaccepted name such as a synonym or misspelling. Null when unknown.',
+            ),
+        })
+        .describe('One published name, with unavailable fields set to null.'),
+    )
+    .nullable()
+    .optional()
+    .describe(
+      'All taxon names in upstream order, only for sections including names. Null when the list is unavailable.',
+    ),
+  establishment: z
+    .object({
+      place_id: z.int().describe('Requested establishment place.'),
+      place: z.string().nullable().describe('Place name on the exact listing, when supplied.'),
+      means: z
+        .string()
+        .nullable()
+        .describe(
+          'Establishment at that exact place, e.g. native or introduced. Null if no exact value was returned.',
+        ),
+    })
+    .optional()
+    .describe('Listing for the requested place_id, independent of names_place_id.'),
+};
+
 /**
  * A document that may carry only some of its sections — what a `sections`
  * selection returns, and what the outline arm returns none of.
@@ -168,10 +212,11 @@ export type PartialTaxonDocument = {
  * `children` is returned. `TaxonDocumentSchema` itself stays unpaged so the
  * `inaturalist://taxa/{taxon_id}` resource contract does not change.
  */
-export type TaxonDocumentRenderInput = PartialTaxonDocument & {
-  children_total?: number | undefined;
-  next_children_offset?: number | null | undefined;
-};
+export type TaxonDocumentRenderInput = PartialTaxonDocument &
+  z.infer<z.ZodObject<typeof taxonExtras>> & {
+    children_total?: number | undefined;
+    next_children_offset?: number | null | undefined;
+  };
 
 /**
  * Sections an agent may name in a `sections` re-call. `summary` is virtual — it
@@ -184,6 +229,7 @@ export const TAXON_SECTIONS = [
   'conservation',
   'photos',
   'encyclopedia',
+  'names',
 ] as const;
 
 /** The document-root scalars the virtual `summary` section stands for. */
@@ -287,6 +333,35 @@ export function renderTaxonDocument(doc: TaxonDocumentRenderInput): string[] {
 
   if (doc.id !== undefined) {
     lines.push(taxonHeading(doc), scalarLine(doc, doc.id));
+  }
+
+  if (doc.establishment) {
+    const { place_id, place, means } = doc.establishment;
+    lines.push(
+      `**Establishment:** ${inlineText(means ?? 'unknown for this exact place')} · place_id ${place_id} · ${inlineText(place ?? 'place name unavailable')}`,
+    );
+  }
+
+  if (doc.names !== undefined) {
+    lines.push('### Names');
+    if (doc.names === null) lines.push('_Names unavailable._');
+    else if (doc.names.length === 0) lines.push('_No names published._');
+    else {
+      // Lexicons interleave upstream. Keep the source ordinal even after grouping.
+      const groups = new Map<string | null, string[]>([['scientific-names', []]]);
+      for (const [index, entry] of doc.names.entries()) {
+        const group = groups.get(entry.lexicon) ?? [];
+        group.push(
+          `- Name ${index + 1} · ${inlineText(entry.name ?? 'name unavailable')} · locale ${inlineText(entry.locale ?? 'unknown')} · is_valid ${entry.is_valid ?? 'unknown'}`,
+        );
+        groups.set(entry.lexicon, group);
+      }
+      for (const [lexicon, names] of groups) {
+        if (names.length === 0) continue;
+        lines.push(`#### ${inlineText(lexicon ?? 'lexicon unknown')}`);
+        for (const name of names) lines.push(name);
+      }
+    }
   }
 
   if (doc.taxonomy) {

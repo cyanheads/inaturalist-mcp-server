@@ -169,11 +169,18 @@ describe('original scope', () => {
     [{ ...inactive, is_active: 'false' }, 'Status of taxon_id 5112 is unknown'],
     [null, 'Status of taxon_id 5112 is unknown'],
   ] as const)('reports only verified lifecycle facts for %j', async (record, expected) => {
+    // Keep unrelated metadata known so any "unknown" comes from the lifecycle lookup.
+    const sighting = rawObservation({
+      taxon: rawTaxon({ native: true, introduced: false, endemic: false, threatened: false }),
+      species_guess: 'Monarch',
+      tags: [],
+      faves_count: 0,
+    });
     const http = createFetchMock([
       { match: profile, respond: Response.json({ results: [record] }) },
       {
         match: /observations\?/,
-        respond: Response.json({ total_results: 1, results: [rawObservation()] }),
+        respond: Response.json({ total_results: 1, results: [sighting] }),
       },
     ]);
     http.install();

@@ -17,18 +17,22 @@ import {
   JsonRpcErrorCode,
   McpError,
   rateLimited,
+  requestCancelled,
   serializationError,
   serviceUnavailable,
   validationError,
 } from '@cyanheads/mcp-ts-core/errors';
 import { fetchWithTimeout, withRetry } from '@cyanheads/mcp-ts-core/utils';
 import { getServerConfig } from '@/config/server-config.js';
+import { type GroupBy, groupCounts, lookupTaxa } from './group-counts.js';
+import { projectCandidate } from './project-candidate.js';
 import {
   buildControlledTermIndex,
   type ControlledTermIndex,
   histogramBuckets,
   projectAnnotationSeries,
   projectControlledTerm,
+  projectEstablishment,
   projectLeaderboardEntry,
   projectObservation,
   projectObservedUsage,
@@ -184,6 +188,33 @@ function isDegradableSupplementalError(err: unknown): err is McpError {
  */
 const RETRY_BASE_DELAY_MS = 2_000;
 
+type NameLookupContext = Context & { readonly namePriority?: 'supplemental' };
+
+/** Optional name probes yield to primary searches and share the request cutoff. */
+export async function optionalNameLookup<T>(
+  ctx: Context,
+  lookup: (bounded: NameLookupContext) => Promise<T>,
+): Promise<T | undefined> {
+  ctx.signal.throwIfAborted();
+  try {
+    const result = await lookup({ ...ctx, namePriority: 'supplemental' });
+    ctx.signal.throwIfAborted();
+    return result;
+  } catch (err) {
+    if (ctx.signal.aborted) {
+      if (err === ctx.signal.reason)
+        throw requestCancelled('Name lookup cancelled.', undefined, { cause: err });
+      throw err;
+    }
+    if (!isDegradableSupplementalError(err)) throw err;
+    ctx.log.debug('Supplemental name lookup unavailable', {
+      code: err.code,
+      reason: err.data?.reason,
+    });
+    return undefined;
+  }
+}
+
 /**
  * Statuses that are an expected caller-input outcome rather than a fault, so a
  * bad `taxon_id` logs at debug instead of filling the error stream. The thrown
@@ -201,6 +232,9 @@ export type Endpoint =
   | 'search'
   | 'observations'
   | 'observations/species_counts'
+  | 'observations/iconic_taxa_counts'
+  | 'observations/iconic_taxa_species_counts'
+  | 'observations/taxonomy'
   | 'observations/histogram'
   | 'observations/observers'
   | 'observations/identifiers'
@@ -224,6 +258,8 @@ const AREA_PARAMS = [
 ] as const;
 
 const OBSERVATION_FILTER_PARAMS = [
+  'without_taxon_id',
+  'without_term_id',
   'taxon_id',
   'd1',
   'd2',
@@ -338,7 +374,22 @@ const TAXON_STATUS_PARAMS = [
   'endemic',
 ] as const;
 
+const NAME_PARAMS = ['locale', 'preferred_place_id'] as const;
+type NamePreferences = { locale?: string; preferred_place_id?: number };
+
+const GROUP_COHORT_PARAMS = [
+  ...AREA_PARAMS,
+  ...OBSERVATION_FILTER_PARAMS,
+  ...OBSERVER_PROJECT_PARAMS,
+  ...TAXON_STATUS_PARAMS,
+  'ident_user_id',
+  'rank',
+  'month',
+] as const;
+
 const LEADERBOARD_PARAMS = [
+  'without_taxon_id',
+  'without_term_id',
   ...AREA_PARAMS,
   ...OBSERVER_PROJECT_PARAMS,
   'term_id',
@@ -362,10 +413,23 @@ const LEADERBOARD_PARAMS = [
  */
 const PARAMETER_ALLOWLIST: Readonly<Record<Endpoint, ReadonlySet<string>>> = {
   controlled_terms: new Set(),
-  'taxa/autocomplete': new Set(['q', 'rank', 'per_page']),
-  taxa: new Set(['id', 'is_active', 'q', 'rank', 'page', 'per_page', 'order_by', 'order']),
-  search: new Set(['q', 'sources', 'per_page', 'page']),
+  'taxa/autocomplete': new Set([...NAME_PARAMS, 'q', 'rank', 'per_page']),
+  taxa: new Set([
+    ...NAME_PARAMS,
+    'all_names',
+    'id',
+    'is_active',
+    'q',
+    'rank',
+    'page',
+    'per_page',
+    'order_by',
+    'order',
+  ]),
+  search: new Set([...NAME_PARAMS, 'q', 'sources', 'per_page', 'page']),
   observations: new Set([
+    ...NAME_PARAMS,
+    'rank',
     ...AREA_PARAMS,
     ...OBSERVATION_FILTER_PARAMS,
     ...OBSERVER_PROJECT_PARAMS,
@@ -392,15 +456,13 @@ const PARAMETER_ALLOWLIST: Readonly<Record<Endpoint, ReadonlySet<string>>> = {
     'per_page',
     'id_below',
   ]),
+  'observations/iconic_taxa_counts': new Set([...GROUP_COHORT_PARAMS, ...NAME_PARAMS]),
+  'observations/iconic_taxa_species_counts': new Set([...GROUP_COHORT_PARAMS, ...NAME_PARAMS]),
+  'observations/taxonomy': new Set(GROUP_COHORT_PARAMS),
   'observations/species_counts': new Set([
-    ...AREA_PARAMS,
-    ...OBSERVATION_FILTER_PARAMS,
-    ...OBSERVER_PROJECT_PARAMS,
-    ...TAXON_STATUS_PARAMS,
-    'ident_user_id',
+    ...NAME_PARAMS,
+    ...GROUP_COHORT_PARAMS,
     'unobserved_by_user_id',
-    'rank',
-    'month',
     'page',
     'per_page',
   ]),
@@ -423,6 +485,7 @@ const PARAMETER_ALLOWLIST: Readonly<Record<Endpoint, ReadonlySet<string>>> = {
     'created_d2',
   ]),
   'identifications/similar_species': new Set([
+    ...NAME_PARAMS,
     ...AREA_PARAMS,
     'taxon_id',
     'd1',
@@ -433,6 +496,7 @@ const PARAMETER_ALLOWLIST: Readonly<Record<Endpoint, ReadonlySet<string>>> = {
   places: new Set(),
   'places/autocomplete': new Set(['q', 'per_page']),
   identifications: new Set([
+    ...NAME_PARAMS,
     ...IDENTIFICATION_PARAMS,
     'order_by',
     'order',
@@ -445,6 +509,17 @@ const PARAMETER_ALLOWLIST: Readonly<Record<Endpoint, ReadonlySet<string>>> = {
 };
 
 /** Drop boundary geometry before projecting and reject invalid rows before inferring misses. */
+const SuggestedTaxon = z.looseObject({
+  id: z.int().positive(),
+  name: optionalText,
+  rank: optionalText,
+  matched_term: optionalText,
+});
+const TaxonSearchHit = z.looseObject({
+  type: optionalText,
+  record: SuggestedTaxon.nullable().default(null),
+});
+
 const PlaceEnvelope = z.object({
   results: z.array(
     z.object({
@@ -483,6 +558,8 @@ export type QueryParams = Readonly<Record<string, QueryValue>>;
 
 type RequestSpec = {
   endpoint: Endpoint;
+  /** Which caller field supplied preferred_place_id for this request. */
+  establishmentLookup?: true;
   /** Path segment appended to the endpoint — an id or comma-joined id list. */
   path?: string;
   params?: QueryParams;
@@ -816,7 +893,7 @@ export class INaturalistService {
             const response = await this.fetchJson(url, spec.endpoint, ctx);
             return response as T;
           } catch (err) {
-            throw mapUpstreamError(err, spec.endpoint);
+            throw mapUpstreamError(err, spec);
           }
         }),
       {
@@ -896,16 +973,49 @@ export class INaturalistService {
 
   // ─── Name resolution ────────────────────────────────────────────────────────
 
+  /** Only place autocomplete caches name suggestions. All optional routes share the same pacer. */
+  private async requestNames<T>(
+    spec: RequestSpec,
+    ctx: NameLookupContext,
+    row: z.ZodType<T>,
+  ): Promise<INaturalistEnvelope<T>> {
+    if (!ctx.namePriority) return this.request(spec, ctx);
+    const page = z.object({
+      total_results: z.int().nonnegative().optional(),
+      results: z.array(row),
+    });
+    const payload =
+      spec.endpoint === 'places/autocomplete'
+        ? await this.readSupplemental(spec, ctx, (body) => page.safeParse(body).success)
+        : await this.fetchSupplemental(spec, this.cacheKey(spec), ctx);
+    ctx.signal.throwIfAborted();
+    if (payload === undefined) throw serviceUnavailable('Additional name lookup unavailable.');
+    const parsed = page.safeParse(payload);
+    if (!parsed.success)
+      throw serializationError('iNaturalist returned malformed name suggestions.', {
+        endpoint: spec.endpoint,
+      });
+    const { total_results, results } = parsed.data;
+    return total_results === undefined ? { results } : { total_results, results };
+  }
+
   /** Word-start name matching or exact ID lookup; explicit pages browse names in ID order. */
   async autocompleteTaxa(
-    params: { q: string; rank?: string | undefined; limit: number; page?: number },
-    ctx: Context,
+    params: NamePreferences & {
+      q: string;
+      rank?: string | undefined;
+      limit: number;
+      page?: number;
+    },
+    ctx: NameLookupContext,
   ): Promise<{ total: number; candidates: ResolvedCandidate[] }> {
     const browse = params.page !== undefined && !isNumericTaxonQuery(params.q);
-    const payload = await this.request<INaturalistEnvelope<RawTaxon>>(
+    const payload = await this.requestNames<RawTaxon>(
       {
         endpoint: browse ? 'taxa' : 'taxa/autocomplete',
         params: {
+          locale: params.locale,
+          preferred_place_id: params.preferred_place_id,
           q: params.q,
           rank: params.rank,
           per_page: params.limit,
@@ -913,9 +1023,10 @@ export class INaturalistService {
         },
       },
       ctx,
+      SuggestedTaxon,
     );
     const candidates: ResolvedCandidate[] = [];
-    for (const raw of payload.results ?? []) {
+    for (const raw of readResultsArray(payload, browse ? 'taxa' : 'taxa/autocomplete')) {
       const record = projectTaxonRecord(raw);
       if (!record) continue;
       candidates.push({
@@ -940,15 +1051,29 @@ export class INaturalistService {
    * projected to the candidate fields before anything is returned.
    */
   async searchRecords(
-    params: { q: string; sources?: string | undefined; limit: number; page?: number },
-    ctx: Context,
+    params: NamePreferences & {
+      q: string;
+      sources?: string | undefined;
+      limit: number;
+      page?: number;
+      projectDescription?: boolean;
+    },
+    ctx: NameLookupContext,
   ): Promise<{ total: number; candidates: ResolvedCandidate[] }> {
-    const payload = await this.request<INaturalistEnvelope<RawSearchResult>>(
+    const payload = await this.requestNames<RawSearchResult>(
       {
         endpoint: 'search',
-        params: { q: params.q, sources: params.sources, per_page: params.limit, page: params.page },
+        params: {
+          q: params.q,
+          sources: params.sources,
+          per_page: params.limit,
+          page: params.page,
+          locale: params.locale,
+          preferred_place_id: params.preferred_place_id,
+        },
       },
       ctx,
+      TaxonSearchHit,
     );
     const results = readResultsArray(payload, 'search');
 
@@ -964,6 +1089,7 @@ export class INaturalistService {
         id: record.id,
         // `||`, not `??`: a member with no display name arrives as null or "".
         name: record.name || record.title || record.login || null,
+        ...(kind === 'project' ? projectCandidate(record, params.projectDescription) : {}),
         ...(kind === 'user' && record.login ? { login: record.login } : {}),
         ...(record.preferred_common_name ? { common_name: record.preferred_common_name } : {}),
         ...(record.rank ? { rank: record.rank } : {}),
@@ -991,29 +1117,14 @@ export class INaturalistService {
   async searchTaxaFallback(
     q: string,
     ctx: Context,
+    preferences: NamePreferences = {},
   ): Promise<{ ok: true; total: number; candidates: ResolvedCandidate[] } | { ok: false }> {
-    ctx.signal.throwIfAborted();
-    try {
-      const result = await this.searchRecords({ q, sources: 'taxa', limit: 100 }, ctx);
-      const candidates = result.candidates.filter((candidate) => candidate.kind === 'taxon');
-      return { ok: true, total: result.total, candidates };
-    } catch (err) {
-      if (ctx.signal.aborted) throw err;
-      if (
-        (err instanceof Error && err.name === 'AbortError') ||
-        (err instanceof McpError && err.code === JsonRpcErrorCode.RequestCancelled)
-      ) {
-        throw err;
-      }
-      if (isDegradableSupplementalError(err)) {
-        ctx.log.debug('Broader taxon search fallback unavailable', {
-          code: err.code,
-          reason: err.data?.reason,
-        });
-        return { ok: false };
-      }
-      throw err;
-    }
+    const result = await optionalNameLookup(ctx, (bounded) =>
+      this.searchRecords({ q, sources: 'taxa', limit: 100, ...preferences }, bounded),
+    );
+    if (!result) return { ok: false };
+    const candidates = result.candidates.filter((candidate) => candidate.kind === 'taxon');
+    return { ok: true, total: result.total, candidates };
   }
 
   // ─── Places ─────────────────────────────────────────────────────────────────
@@ -1035,13 +1146,14 @@ export class INaturalistService {
   async autocompletePlaces(
     q: string,
     perPage: number,
-    ctx: Context,
+    ctx: NameLookupContext,
   ): Promise<{ total: number; places: ProjectedPlace[] }> {
-    const payload = await this.request<INaturalistEnvelope<RawPlace>>(
+    const payload = await this.requestNames<RawPlace>(
       { endpoint: 'places/autocomplete', params: { q, per_page: perPage } },
       ctx,
+      PlaceEnvelope.shape.results.element,
     );
-    const places = (payload.results ?? []).map(projectPlace);
+    const places = readResultsArray(payload, 'places/autocomplete').map(projectPlace);
     return { total: payload.total_results ?? places.length, places };
   }
 
@@ -1070,12 +1182,13 @@ export class INaturalistService {
     filters: QueryParams,
     pagination: { per_page: number; page: number } | { per_page: number; id_below: string },
     ctx: Context,
+    preferences: NamePreferences = {},
   ) {
     const parsed = IdentificationPage.safeParse(
       await this.request(
         {
           endpoint: 'identifications',
-          params: { ...filters, ...pagination, order_by: 'id', order: 'desc' },
+          params: { ...filters, ...preferences, ...pagination, order_by: 'id', order: 'desc' },
         },
         ctx,
       ),
@@ -1134,7 +1247,7 @@ export class INaturalistService {
       const cachedReads = await Promise.all(
         stillUnnamedIds.map(async (id) => {
           const cached = await this.readCache<unknown>(
-            this.cacheKey({ endpoint: 'taxa', path: String(id) }),
+            this.cacheKey({ endpoint: 'taxa', path: String(id), params: preferences }),
             ctx,
           );
           return [id, cached] as const;
@@ -1159,7 +1272,7 @@ export class INaturalistService {
           const payload = await this.readSupplemental(
             {
               endpoint: 'taxa',
-              params: { id: chunk, is_active: 'any', per_page: chunk.length },
+              params: { id: chunk, is_active: 'any', per_page: chunk.length, ...preferences },
             },
             ctx,
             (body) => TaxaBatchEnvelope.safeParse(body).success,
@@ -1219,13 +1332,16 @@ export class INaturalistService {
     params: QueryParams,
     include: ReadonlySet<ObservationExpansion>,
     ctx: Context,
+    preloadedTerms?: ControlledTerm[] | null,
   ): Promise<{
     total: number;
     observations: ProjectedObservation[];
     controlledTerms?: ControlledTerm[];
   }> {
     const [controlledTerms, payload] = await Promise.all([
-      include.has('annotations') ? this.getControlledTerms(ctx) : undefined,
+      include.has('annotations') && preloadedTerms === undefined
+        ? this.getControlledTerms(ctx)
+        : preloadedTerms,
       this.request<INaturalistEnvelope<RawObservation>>({ endpoint: 'observations', params }, ctx),
     ]);
     const terms = controlledTerms ? buildControlledTermIndex(controlledTerms) : undefined;
@@ -1258,13 +1374,17 @@ export class INaturalistService {
     ids: readonly number[],
     include: ReadonlySet<ObservationExpansion>,
     ctx: Context,
-    { arrayOffset = 0, arrayLimit }: { arrayOffset?: number; arrayLimit?: number } = {},
+    {
+      arrayOffset = 0,
+      arrayLimit,
+      ...preferences
+    }: NamePreferences & { arrayOffset?: number; arrayLimit?: number } = {},
   ): Promise<{ observations: ProjectedObservation[]; unresolved: number[] }> {
     const requested = [...new Set(ids)];
     const [terms, payload] = await Promise.all([
       include.has('annotations') ? this.getControlledTermIndex(ctx) : undefined,
       this.request<INaturalistEnvelope<RawObservation>>(
-        { endpoint: 'observations', path: requested.join(',') },
+        { endpoint: 'observations', path: requested.join(','), params: preferences },
         ctx,
       ),
     ]);
@@ -1285,6 +1405,22 @@ export class INaturalistService {
 
   // ─── Aggregates ─────────────────────────────────────────────────────────────
 
+  /** Resolve all exclusion IDs before the upstream can silently ignore one. */
+  getExcludedTaxa(ids: number[], ctx: Context) {
+    return lookupTaxa(ids, (endpoint, params) => this.request({ endpoint, params }, ctx));
+  }
+
+  /** Rank groups across the full cohort, then resolve common names for this page. */
+  getGroupCounts(
+    groupBy: GroupBy,
+    params: QueryParams & { page: number; per_page: number },
+    ctx: Context,
+  ) {
+    return groupCounts(groupBy, params, (endpoint, query) =>
+      this.request({ endpoint, params: query }, ctx),
+    );
+  }
+
   /**
    * Leaf taxa in an area, pre-aggregated upstream and ranked by count.
    * Positions are absolute, counted from the page offset against the raw row
@@ -1301,7 +1437,13 @@ export class INaturalistService {
     );
     const offset = (params.page - 1) * params.per_page;
     const species = (payload.results ?? [])
-      .map((raw, index) => projectSpeciesCount(raw, offset + index + 1))
+      .map((raw, index) =>
+        projectSpeciesCount(
+          raw,
+          offset + index + 1,
+          typeof params.place_id === 'number' ? params.place_id : undefined,
+        ),
+      )
       .filter((row): row is SpeciesCount => row !== null);
     return { total: payload.total_results ?? species.length, species };
   }
@@ -1379,7 +1521,12 @@ export class INaturalistService {
       ctx,
     );
     const similar = (payload.results ?? [])
-      .map(projectSimilarSpecies)
+      .map((raw) =>
+        projectSimilarSpecies(
+          raw,
+          typeof params.place_id === 'number' ? params.place_id : undefined,
+        ),
+      )
       .filter((row): row is SimilarSpecies => row !== null);
     return { total: payload.total_results ?? similar.length, similar };
   }
@@ -1388,12 +1535,52 @@ export class INaturalistService {
    * The taxon profile, projected. Returns `null` for the empty `results` array
    * upstream answers a missing id with — it never returns a 404.
    */
-  async getTaxon(taxonId: number, ctx: Context): Promise<ProjectedTaxonDocument | null> {
+  async getTaxon(
+    taxonId: number,
+    ctx: Context,
+    { place_id, ...preferences }: NamePreferences & { all_names?: true; place_id?: number } = {},
+  ): Promise<ProjectedTaxonDocument | null> {
+    const separate = place_id !== undefined && place_id !== preferences.preferred_place_id;
+    const bounded = separate
+      ? {
+          ...ctx,
+          signal: AbortSignal.any([
+            ctx.signal,
+            AbortSignal.timeout(
+              Math.max(0, Date.parse(ctx.timestamp) + SUPPLEMENTAL_CUTOFF_MS - Date.now()),
+            ),
+          ]),
+        }
+      : ctx;
+    const path = String(taxonId);
     const payload = await this.request<INaturalistEnvelope<RawTaxonDocument>>(
-      { endpoint: 'taxa', path: String(taxonId) },
-      ctx,
+      { endpoint: 'taxa', path, params: preferences },
+      bounded,
     );
-    return projectTaxonDocument(payload.results?.[0]);
+    bounded.signal.throwIfAborted();
+    const raw = payload.results?.[0];
+    const doc = projectTaxonDocument(raw, preferences.all_names);
+    if (!doc || place_id === undefined) return doc;
+    // A different preferred place also changes common names throughout the profile.
+    const source = separate
+      ? (
+          await this.request<INaturalistEnvelope<RawTaxonDocument>>(
+            {
+              endpoint: 'taxa',
+              path,
+              params: { preferred_place_id: place_id },
+              establishmentLookup: true,
+            },
+            bounded,
+          )
+        ).results?.[0]
+      : raw;
+    bounded.signal.throwIfAborted();
+    if (source?.id !== taxonId || doc.id !== taxonId)
+      throw serializationError(
+        'iNaturalist did not return the requested taxon for its establishment lookup. Retry the lookup.',
+      );
+    return { ...doc, establishment: projectEstablishment(source, place_id) };
   }
 
   /**
@@ -1762,7 +1949,7 @@ export class INaturalistService {
         signal: entry.controller.signal,
       });
     } catch (err) {
-      this.finishSupplementalError(entry, err);
+      this.finishSupplementalError(entry, preferredPlaceError(err, entry.spec) ?? err);
       return;
     } finally {
       this.releaseSlot();
@@ -1830,8 +2017,41 @@ function readResultsArray<T>(payload: INaturalistEnvelope<T>, endpoint: Endpoint
   return payload.results ?? [];
 }
 
-function mapUpstreamError(err: unknown, endpoint: Endpoint): unknown {
+/** A search query can echo error-like text. Match only the precise API error for the sent ID. */
+function preferredPlaceError(err: unknown, spec: RequestSpec) {
+  const place = spec.params?.preferred_place_id;
+  if (
+    typeof place !== 'number' ||
+    !(err instanceof McpError) ||
+    err.data?.status !== 422 ||
+    typeof err.data.body !== 'string'
+  )
+    return;
+  const expected = `Unknown preferred_place_id ${place}`;
+  const body = err.data.body.trim();
+  if (body !== expected) {
+    if (!body.startsWith('{')) return;
+    let value: unknown;
+    try {
+      value = JSON.parse(body);
+    } catch (error) {
+      if (error instanceof SyntaxError) return;
+      throw error;
+    }
+    if (!z.object({ error: z.literal(expected) }).safeParse(value).success) return;
+  }
+  const field = spec.establishmentLookup ? 'place_id' : 'names_place_id';
+  return validationError(`iNaturalist does not recognize that ${field}.`, {
+    reason: 'unknown_place_id',
+    retryable: false,
+  });
+}
+
+function mapUpstreamError(err: unknown, spec: RequestSpec): unknown {
   if (!(err instanceof McpError)) return err;
+  const preference = preferredPlaceError(err, spec);
+  if (preference) return preference;
+  const { endpoint } = spec;
   // /v1/search takes none of the ID filter parameters below; do not let an
   // echoed query string in a 422 body spoof a typed unknown_*_id error.
   if (endpoint === 'search') return err;

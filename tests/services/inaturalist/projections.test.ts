@@ -220,6 +220,7 @@ describe('buildControlledTermIndex / decodeAnnotations', () => {
       attribute_id: 1,
       value_id: 6,
       by: 'the_insect_cabinet',
+      vote_score: null,
     });
   });
 
@@ -235,6 +236,7 @@ describe('buildControlledTermIndex / decodeAnnotations', () => {
       attribute_id: 999,
       value_id: 999,
       by: 'the_insect_cabinet',
+      vote_score: null,
     });
   });
 
@@ -429,6 +431,7 @@ describe('projectObservation', () => {
         attribute_id: 1,
         value_id: 6,
         by: 'the_insect_cabinet',
+        vote_score: null,
       },
     ]);
   });

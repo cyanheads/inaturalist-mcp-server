@@ -130,6 +130,9 @@ describe('definition smoke test', () => {
       updated_at: null,
       taxon: null,
       place_guess: null,
+      species_guess: 'Blue flag',
+      tags: ['iris', 'prairie'],
+      faves_count: 0,
       coordinate: null,
       obscured: false,
       geoprivacy: null,
@@ -152,7 +155,13 @@ describe('definition smoke test', () => {
       description: null,
       observation_fields: [],
     });
-    expect(record).toMatchObject({ identifications_total: 0, description: null });
+    expect(record).toMatchObject({
+      identifications_total: 0,
+      description: null,
+      species_guess: 'Blue flag',
+      tags: ['iris', 'prairie'],
+      faves_count: 0,
+    });
   });
 
   it('advertises only reachable search record fields while retaining all media expansions', () => {

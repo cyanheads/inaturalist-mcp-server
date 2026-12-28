@@ -5,6 +5,7 @@
 
 import { tool, z } from '@cyanheads/mcp-ts-core';
 import { JsonRpcErrorCode } from '@cyanheads/mcp-ts-core/errors';
+import { EstablishmentMeansSchema, establishmentLine } from '@/mcp-server/tools/establishment.js';
 import {
   applyLimit,
   LIMIT_CAPS,
@@ -12,6 +13,10 @@ import {
   radiusClampNotice,
   SERVED_CAPS,
 } from '@/mcp-server/tools/limit-policy.js';
+import {
+  namePreferenceInputShape,
+  namePreferenceParams,
+} from '@/mcp-server/tools/name-preferences.js';
 import {
   areaInputShape,
   captiveCohortNotice,
@@ -37,6 +42,7 @@ const SimilarSpeciesSchema = z
       .describe('Taxon id of the look-alike — pass it to inaturalist_get_taxon for its profile.'),
     name: z.string().nullable().describe('Scientific name.'),
     common_name: z.string().nullable().describe('Preferred common name, when one is recorded.'),
+    establishment_means: EstablishmentMeansSchema,
     rank: z.string().nullable().describe('Taxonomic rank, e.g. "species".'),
     observations_count: z
       .number()
@@ -67,6 +73,7 @@ export const inaturalistGetSimilarSpecies = tool('inaturalist_get_similar_specie
         'Numeric taxon id to find look-alikes for, at genus or finer — a genus, species, or subspecies; a family or anything coarser is refused. Resolve a name to an id with inaturalist_resolve_name.',
       ),
     ...areaInputShape,
+    ...namePreferenceInputShape,
     ...dateRangeInputShape,
     quality_grade,
     captive,
@@ -127,7 +134,7 @@ export const inaturalistGetSimilarSpecies = tool('inaturalist_get_similar_specie
     {
       reason: 'unknown_place_id',
       code: JsonRpcErrorCode.ValidationError,
-      when: 'iNaturalist answered 422 because place_id does not exist.',
+      when: 'iNaturalist does not recognize place_id or names_place_id.',
       recovery: 'Find the area with inaturalist_find_places and pass the place id it returns.',
       thrownBy: 'service',
     },
@@ -202,6 +209,7 @@ export const inaturalistGetSimilarSpecies = tool('inaturalist_get_similar_specie
     );
 
     const params: QueryParams = {
+      ...namePreferenceParams(input),
       ...area.value,
       ...dates.value,
       taxon_id: input.taxon_id,
@@ -284,6 +292,7 @@ export const inaturalistGetSimilarSpecies = tool('inaturalist_get_similar_specie
         '',
         `${index + 1}. **${inlineText(species.common_name ?? 'no common name')}** (*${inlineText(species.name ?? 'name not recorded')}*) — ${species.misidentification_count} observations identified as both · ${inlineText(species.rank ?? 'rank not recorded')} · ${species.observations_count ?? 'observation count not published'} observations · taxon_id ${species.taxon_id}`,
       );
+      lines.push(...establishmentLine(species.establishment_means));
       if (species.photo) lines.push(...renderPhoto(species.photo, 'Photo'));
     }
     return [{ type: 'text', text: lines.join('\n') }];

@@ -180,6 +180,7 @@ export function emptyFilterNotice(input: object): string | undefined {
           'license',
           'photo_license',
           'ident_taxon_id',
+          'without_taxon_id',
           'csi',
           'term_id',
           'term_value_id',
@@ -401,7 +402,7 @@ export const observerProjectInputShape = {
     .max(UPSTREAM_INT_MAX)
     .optional()
     .describe(
-      'Restrict to observations in one project, by numeric project id from inaturalist_resolve_name type project.',
+      'Restrict to observations in one project, by numeric project id from inaturalist_resolve_name type project. Your filters further restrict collection and umbrella results. Traditional project criteria describe entry rules and may differ from current records.',
     ),
 };
 

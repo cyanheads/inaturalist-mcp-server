@@ -306,6 +306,7 @@ export function projectedAnnotation(
     attribute_id: 1,
     value_id: 6,
     by: 'the_insect_cabinet',
+    vote_score: null,
     ...overrides,
   };
 }
@@ -355,8 +356,9 @@ export function projectedComment(overrides: Partial<ProjectedComment> = {}): Pro
 }
 
 export function projectedObservation(
-  overrides: Partial<ProjectedObservation> = {},
+  overrides: Partial<Omit<ProjectedObservation, 'taxon'>> & { taxon?: TaxonSummary | null } = {},
 ): ProjectedObservation {
+  const { taxon = taxonSummary(), ...fields } = overrides;
   return {
     id: 401617560,
     uuid: 'abc-uuid-1',
@@ -365,8 +367,11 @@ export function projectedObservation(
     observed_at: '2026-06-01T10:00:00-07:00',
     created_at: null,
     updated_at: null,
-    taxon: taxonSummary(),
+    taxon: taxon && { native: null, introduced: null, endemic: null, threatened: null, ...taxon },
     place_guess: 'Seattle, WA',
+    species_guess: null,
+    tags: null,
+    faves_count: null,
     coordinate: coordinate(),
     obscured: false,
     geoprivacy: null,
@@ -384,7 +389,7 @@ export function projectedObservation(
     comments_count: 1,
     community_taxon_id: 48662,
     outlinks: [{ source: 'GBIF', url: 'http://www.gbif.org/occurrence/5000000001' }],
-    ...overrides,
+    ...fields,
   };
 }
 

@@ -14,6 +14,16 @@ import {
   radiusClampNotice,
 } from '@/mcp-server/tools/limit-policy.js';
 import {
+  namePreferenceInputShape,
+  namePreferenceParams,
+} from '@/mcp-server/tools/name-preferences.js';
+import {
+  exclusionGuidance,
+  exclusionShape,
+  exclusionTrailer,
+  resolveExclusions,
+} from '@/mcp-server/tools/observation-exclusions.js';
+import {
   type AreaInput,
   annotationFilterNotice,
   annotationMembershipNotice,
@@ -117,7 +127,9 @@ export const inaturalistSearchObservations = tool('inaturalist_search_observatio
   annotations: { readOnlyHint: true, openWorldHint: true },
 
   input: z.object({
+    ...exclusionShape,
     ...areaInputShape,
+    ...namePreferenceInputShape,
     taxon_id: z
       .number()
       .int()
@@ -185,10 +197,10 @@ export const inaturalistSearchObservations = tool('inaturalist_search_observatio
       'Free text matched across observation properties.',
     ),
     search_on: blankAsUnset(z.enum(['names', 'tags', 'description', 'place']).optional()).describe(
-      'Narrow what q matches against. Requires q.',
+      'Narrow what q matches against. Use tags to search the observer’s tags. Requires q.',
     ),
     order_by: blankAsUnset(z.enum(ORDER_BY).default('observed_on')).describe(
-      'Sort field. observed_on, created_at, updated_at, and id page cleanly within 10,000 results; votes, species_guess, geo_score, and random can repeat and skip records across pages because upstream does not stabilize ties or reshuffles per request. Set "id" with order "desc" for a complete walk or past 10,000 results: that is the one ordering next_cursor continues, so it is the only one that issues a next_cursor. A cursor forces it.',
+      'votes sorts by faves_count, species_guess by the observer’s label. observed_on, created_at, updated_at, and id page cleanly within 10,000 results; votes, species_guess, geo_score, and random can repeat and skip records across pages because upstream does not stabilize ties or reshuffles per request. Set "id" with order "desc" for a complete walk or past 10,000 results: that is the one ordering next_cursor continues, so it is the only one that issues a next_cursor. A cursor forces it.',
     ),
     order: blankAsUnset(z.enum(['asc', 'desc']).default('desc')).describe('Sort direction.'),
     page: z
@@ -228,6 +240,7 @@ export const inaturalistSearchObservations = tool('inaturalist_search_observatio
   enrichment: {
     applied_filters: z
       .object({
+        ...exclusionShape,
         quality_grade: z
           .array(z.string())
           .describe(
@@ -255,15 +268,23 @@ export const inaturalistSearchObservations = tool('inaturalist_search_observatio
   enrichmentTrailer: {
     applied_filters: {
       render: (filters) =>
-        `**Applied filters:** quality_grade ${filters.quality_grade.join(', ')} · captive: ${filters.captive} · ordered by ${filters.order_by} ${filters.order}${filters.ordering_forced_by_cursor ? ' (forced by cursor)' : ''}`,
+        `**Applied filters:** quality_grade ${filters.quality_grade.join(', ')} · captive: ${filters.captive} · ordered by ${filters.order_by} ${filters.order}${filters.ordering_forced_by_cursor ? ' (forced by cursor)' : ''}${exclusionTrailer(filters)}`,
     },
   },
 
   errors: [
     {
+      reason: 'unknown_term_id',
+      code: JsonRpcErrorCode.ValidationError,
+      when: 'without_term_id is absent from the published annotation attributes.',
+      recovery:
+        'Choose an attribute ID from inaturalist_list_reference topic controlled_terms or omit without_term_id.',
+      thrownBy: 'service',
+    },
+    {
       reason: 'unknown_place_id',
       code: JsonRpcErrorCode.ValidationError,
-      when: 'iNaturalist answered 422 because place_id does not exist.',
+      when: 'iNaturalist does not recognize place_id or names_place_id.',
       recovery: 'Find the area with inaturalist_find_places and pass the place id it returns.',
       thrownBy: 'service',
     },
@@ -326,7 +347,7 @@ export const inaturalistSearchObservations = tool('inaturalist_search_observatio
     {
       reason: 'unknown_taxon_id',
       code: JsonRpcErrorCode.ValidationError,
-      when: 'iNaturalist answered 422 because the taxon_id does not exist.',
+      when: 'The taxon_id or an ID in without_taxon_id does not exist.',
       recovery:
         'Resolve the organism name with inaturalist_resolve_name and pass the taxon id it returns.',
       thrownBy: 'service',
@@ -420,7 +441,11 @@ export const inaturalistSearchObservations = tool('inaturalist_search_observatio
 
     const orderBy = usingCursor ? 'id' : input.order_by;
     const order = usingCursor ? 'desc' : input.order;
+    const service = getINaturalistService();
+    const exclusions = await resolveExclusions(input, service, ctx);
     const params: QueryParams = {
+      ...namePreferenceParams(input),
+      ...exclusions.params,
       ...area.value,
       ...annotation.value,
       ...dates.value,
@@ -464,11 +489,11 @@ export const inaturalistSearchObservations = tool('inaturalist_search_observatio
     });
 
     const include = new Set<ObservationExpansion>(input.include ?? []);
-    const service = getINaturalistService();
     const { total, observations, controlledTerms } = await service.searchObservations(
       params,
       include,
       ctx,
+      exclusions.terms,
     );
     const ignoredFilters = emptyFilterNotice(input);
     const radiusNotice = radiusClampNotice(
@@ -477,9 +502,7 @@ export const inaturalistSearchObservations = tool('inaturalist_search_observatio
       'inaturalist_search_observations',
     );
     const taxonNotice = await taxonStatusNotice(input.taxon_id, ctx);
-    const terms = input.term_id?.length
-      ? (controlledTerms ?? (await service.getControlledTermsSupplemental(ctx)))
-      : undefined;
+    const terms = controlledTerms ?? (await exclusions.membershipTerms());
     const membershipNotice = annotationMembershipNotice(input, terms);
     const notices = [
       limit.notice,
@@ -487,6 +510,7 @@ export const inaturalistSearchObservations = tool('inaturalist_search_observatio
       ignoredFilters,
       annotationFilterNotice(input),
       membershipNotice,
+      exclusions.notice,
       captiveCohortNotice(input),
       taxonNotice,
     ].filter((notice): notice is string => notice !== undefined);
@@ -495,6 +519,7 @@ export const inaturalistSearchObservations = tool('inaturalist_search_observatio
     const hasMore = observations.length >= perPage && page * perPage < total;
     ctx.enrich({
       applied_filters: {
+        ...exclusions.params,
         quality_grade: input.quality_grade,
         captive: input.captive,
         order_by: orderBy,
@@ -522,6 +547,8 @@ export const inaturalistSearchObservations = tool('inaturalist_search_observatio
         emptyNotice = zeroHitNotice(input, {
           suppressAnnotationCheck: membershipNotice !== undefined,
         });
+        const guidance = exclusionGuidance(input);
+        if (guidance) emptyNotice += ` ${guidance}`;
       }
       ctx.enrich.notice([...notices, emptyNotice].join(' '));
       return { total_results: total, observations, has_more: false };

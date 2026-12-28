@@ -8,6 +8,12 @@ import { tool, z } from '@cyanheads/mcp-ts-core';
 import { JsonRpcErrorCode } from '@cyanheads/mcp-ts-core/errors';
 import { radiusClampNotice } from '@/mcp-server/tools/limit-policy.js';
 import {
+  exclusionGuidance,
+  exclusionShape,
+  exclusionTrailer,
+  resolveExclusions,
+} from '@/mcp-server/tools/observation-exclusions.js';
+import {
   annotationFilterNotice,
   annotationMembershipNotice,
   areaInputShape,
@@ -67,7 +73,7 @@ const AnnotationSeriesSchema = z
     total: z
       .number()
       .describe(
-        'Upstream observation count for this annotation pair in the cohort; can exceed the 12-month bucket sum when undated casual records match, and can differ slightly from a single-value filtered histogram.',
+        'Observations carrying this pair, including voted-down annotations. Undated casual records can raise the total above the 12-month bucket sum.',
       ),
     buckets: z
       .array(
@@ -90,6 +96,7 @@ export const inaturalistGetHistogram = tool('inaturalist_get_histogram', {
   annotations: { readOnlyHint: true, openWorldHint: true },
 
   input: z.object({
+    ...exclusionShape,
     taxon_id: z
       .number()
       .int()
@@ -123,7 +130,7 @@ export const inaturalistGetHistogram = tool('inaturalist_get_histogram', {
       .boolean()
       .optional()
       .describe(
-        'When true, also return monthly phenology curves (annotation_series) for every annotation attribute/value pair recorded in the cohort alongside the main histogram. Requires interval "month_of_year" and date_field "observed". Series counts come from upstream annotation aggregation and can differ slightly from a single-value filtered histogram.',
+        'When true, also return monthly phenology curves (annotation_series) for every annotation attribute/value pair recorded in the cohort alongside the main histogram. Requires interval "month_of_year" and date_field "observed". Series can include voted-down annotations that a single-value filtered histogram excludes.',
       ),
     bucket_offset: z
       .number()
@@ -168,13 +175,14 @@ export const inaturalistGetHistogram = tool('inaturalist_get_histogram', {
       .array(AnnotationSeriesSchema)
       .optional()
       .describe(
-        'Monthly phenology curves for every annotation value recorded in the cohort, sorted descending by total. Present only when by_annotation is true (empty array when no annotated observations match). Unaffected by bucket_offset; series totals come from upstream annotation aggregation and can differ slightly from a single-value filtered histogram.',
+        'Monthly phenology curves for every annotation value recorded in the cohort, sorted descending by total. Present only when by_annotation is true (empty array when no annotated observations match). Unaffected by bucket_offset. Totals can exceed a single-value filtered histogram because they include voted-down annotations.',
       ),
   }),
 
   enrichment: {
     applied_filters: z
       .object({
+        ...exclusionShape,
         quality_grade: z.array(z.string()).describe('Identification tiers actually searched.'),
         captive: z.boolean().describe('Captive-only when true, wild-only when false.'),
         date_field: z.string().describe('Which date the buckets were built from.'),
@@ -204,11 +212,19 @@ export const inaturalistGetHistogram = tool('inaturalist_get_histogram', {
   enrichmentTrailer: {
     applied_filters: {
       render: (filters) =>
-        `**Applied filters:** quality_grade ${filters.quality_grade.join(', ')} · captive: ${filters.captive} · bucketed by ${filters.date_field} date${filters.window_start !== undefined ? ` · window_start ${filters.window_start}` : ''}`,
+        `**Applied filters:** quality_grade ${filters.quality_grade.join(', ')} · captive: ${filters.captive} · bucketed by ${filters.date_field} date${filters.window_start !== undefined ? ` · window_start ${filters.window_start}` : ''}${exclusionTrailer(filters)}`,
     },
   },
 
   errors: [
+    {
+      reason: 'unknown_term_id',
+      code: JsonRpcErrorCode.ValidationError,
+      when: 'without_term_id is absent from the published annotation attributes.',
+      recovery:
+        'Choose an attribute ID from inaturalist_list_reference topic controlled_terms or omit without_term_id.',
+      thrownBy: 'service',
+    },
     {
       reason: 'conflicting_observer',
       code: JsonRpcErrorCode.ValidationError,
@@ -270,7 +286,7 @@ export const inaturalistGetHistogram = tool('inaturalist_get_histogram', {
     {
       reason: 'unknown_taxon_id',
       code: JsonRpcErrorCode.ValidationError,
-      when: 'iNaturalist answered 422 because the taxon_id does not exist.',
+      when: 'The taxon_id or an ID in without_taxon_id does not exist.',
       recovery:
         'Resolve the organism name with inaturalist_resolve_name and pass the taxon id it returns.',
       thrownBy: 'service',
@@ -318,7 +334,10 @@ export const inaturalistGetHistogram = tool('inaturalist_get_histogram', {
       );
     }
 
+    const service = getINaturalistService();
+    const exclusions = await resolveExclusions(input, service, ctx);
     const cohortParams: QueryParams = {
+      ...exclusions.params,
       ...area.value,
       ...annotation.value,
       ...dates.value,
@@ -360,7 +379,6 @@ export const inaturalistGetHistogram = tool('inaturalist_get_histogram', {
       bucketOffset: offset,
     });
 
-    const service = getINaturalistService();
     const [allBuckets, annotationSeries] = await Promise.all([
       service.getHistogram(
         windowStart !== undefined ? { ...params, [lowerField]: windowStart } : params,
@@ -377,6 +395,7 @@ export const inaturalistGetHistogram = tool('inaturalist_get_histogram', {
     // overwrites these only where further buckets remain after this slice.
     ctx.enrich({
       applied_filters: {
+        ...exclusions.params,
         quality_grade: input.quality_grade,
         captive: input.captive,
         date_field: input.date_field,
@@ -394,9 +413,7 @@ export const inaturalistGetHistogram = tool('inaturalist_get_histogram', {
     // the returned bucket count rather than suggesting filter loosening.
     const radiusNotice = radiusClampNotice(area.radiusClamp, ctx, 'inaturalist_get_histogram');
     const taxonNotice = await taxonStatusNotice(input.taxon_id, ctx);
-    const terms = input.term_id?.length
-      ? await service.getControlledTermsSupplemental(ctx)
-      : undefined;
+    const terms = await exclusions.membershipTerms();
     const membershipNotice = annotationMembershipNotice(input, terms);
     const notice = [
       generatedStart && total === 0
@@ -406,11 +423,13 @@ export const inaturalistGetHistogram = tool('inaturalist_get_histogram', {
       emptyFilterNotice(input),
       annotationFilterNotice(input),
       membershipNotice,
+      exclusions.notice,
       generatedStart
         ? `Using generated ${lowerField}=${windowStart} as the histogram window start. total sums this window's upstream buckets, including any not shown.`
         : undefined,
       captiveCohortNotice(input),
       taxonNotice,
+      total === 0 ? exclusionGuidance(input) : undefined,
       total === 0
         ? zeroHitNotice(input, Object.keys(area.value).length > 0, generatedStart, {
             suppressAnnotationCheck: membershipNotice !== undefined,

@@ -25,7 +25,9 @@ const EntrySchema = z
     id: z
       .number()
       .optional()
-      .describe('Numeric attribute id, on the controlled_terms topic. Pass it as term_id.'),
+      .describe(
+        'Numeric attribute ID on the controlled_terms topic. Use in term_id or pass one as without_term_id to find records missing that annotation.',
+      ),
     code: z.string().optional().describe('Static filter value, e.g. "needs_id", "cc0", "Aves".'),
     label: z.string().nullable().describe('Human-readable name for the entry.'),
     notes: z
@@ -89,7 +91,7 @@ export const inaturalistListReference = tool('inaturalist_list_reference', {
               .number()
               .nullable()
               .describe(
-                'Attribute id for term_id on search, species counts, or histogram; null when omitted upstream.',
+                'Attribute ID for term_id on observation search, species counts, histogram and leaderboard. Null when omitted upstream.',
               ),
             value: z
               .string()
@@ -111,7 +113,7 @@ export const inaturalistListReference = tool('inaturalist_list_reference', {
       )
       .optional()
       .describe(
-        'Worldwide annotation usage across every quality grade, wild and captive (not filtered by area, quality grade, or captivity), most-used first; present with taxon_id.',
+        'Worldwide annotation usage across every quality grade, wild and captive (not filtered by area, quality grade, or captivity), most-used first. Present with taxon_id. Counts can include voted-down annotations that term filters exclude.',
       ),
   }),
 

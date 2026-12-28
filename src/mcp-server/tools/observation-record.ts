@@ -69,6 +69,12 @@ export const AnnotationSchema = z
     attribute_id: z.number().describe('Attribute id, usable as term_id on the search tools.'),
     value_id: z.number().describe('Value id, usable as term_value_id on the search tools.'),
     by: z.string().nullable().describe('Login of the member who added the annotation.'),
+    vote_score: z
+      .number()
+      .nullable()
+      .describe(
+        'Community vote score. Negative scores are voted down and excluded by positive annotation filters. A tie still qualifies. Null means unknown.',
+      ),
   })
   .describe('One decoded annotation on the record.');
 
@@ -220,13 +226,50 @@ export const ObservationSchema = z
       .string()
       .nullable()
       .describe('Record update timestamp, verbatim from upstream. Null when absent.'),
-    taxon: TaxonSummarySchema.nullable().describe(
-      'Current identification. Null when nobody has identified the record.',
-    ),
+    taxon: TaxonSummarySchema.extend({
+      native: z
+        .boolean()
+        .nullable()
+        .describe('Native flag at the observation location. Null when unavailable.'),
+      introduced: z
+        .boolean()
+        .nullable()
+        .describe('Introduced flag at the observation location. Null when unavailable.'),
+      endemic: z
+        .boolean()
+        .nullable()
+        .describe('Endemic flag at the observation location. Null when unavailable.'),
+      threatened: z
+        .boolean()
+        .nullable()
+        .describe('Threatened flag at the observation location. Null when unavailable.'),
+    })
+      .nullable()
+      .describe(
+        'Current identification. Null when nobody has identified the record. A false flag establishes no opposite status.',
+      ),
     place_guess: z
       .string()
       .nullable()
       .describe('Locality text written by the observer. Third-party free text.'),
+    species_guess: z
+      .string()
+      .nullable()
+      .describe(
+        'Observer’s label for the organism. It can differ from the assigned taxon. Null when unavailable.',
+      ),
+    tags: z
+      .array(z.string().describe('One observer tag.'))
+      .nullable()
+      .describe(
+        'Observer’s tags in order, searchable with search_on "tags". Null when unavailable.',
+      ),
+    faves_count: z
+      .number()
+      .nullable()
+      .describe(
+        'Faves used by order_by "votes", independent of identification and data-quality votes. Null when unavailable.',
+      ),
     coordinate: CoordinateSchema.nullable().describe(
       'Public coordinate. Null when the record carries none.',
     ),
@@ -638,7 +681,13 @@ export function renderObservation(observation: ObservationOutput, arrayOffset = 
     });
     lines.push(`**Outlinks:** ${links.length === 0 ? 'none' : links.join(' · ')}`);
   }
-  if (observation.taxon) lines.push(`**Identified as:** ${taxonLine(observation.taxon)}`);
+  if (observation.taxon) {
+    const { native, introduced, endemic, threatened } = observation.taxon;
+    lines.push(
+      `**Identified as:** ${taxonLine(observation.taxon)}`,
+      `**Location flags:** native ${native ?? 'unknown'} · introduced ${introduced ?? 'unknown'} · endemic ${endemic ?? 'unknown'} · threatened ${threatened ?? 'unknown'}`,
+    );
+  }
   lines.push(
     `**Observed:** ${inlineText(observation.observed_on ?? 'date not recorded')} · ${inlineText(observation.observed_at ?? 'no timestamp recorded')}`,
     `**created_at:** ${inlineText(observation.created_at ?? 'null')} · **updated_at:** ${inlineText(observation.updated_at ?? 'null')}`,
@@ -655,6 +704,19 @@ export function renderObservation(observation: ObservationOutput, arrayOffset = 
     );
   } else {
     lines.push(`**Location:** no public coordinate · obscured: ${observation.obscured}`);
+  }
+  lines.push(`**Faves:** ${observation.faves_count ?? 'unknown'}`);
+  const guess = observation.species_guess;
+  if (guess) lines.push('**Species guess:**', `> ${inlineText(guess)}`, '');
+  else lines.push(`**Species guess:** ${guess === null ? 'unknown' : 'empty string'}`);
+  if (observation.tags?.length) {
+    for (const [index, tag] of observation.tags.entries()) {
+      const label = `**Tag ${index + 1}:**`;
+      if (tag) lines.push(label, `> ${inlineText(tag)}`, '');
+      else lines.push(`${label} empty string`);
+    }
+  } else {
+    lines.push(`**Tags:** ${observation.tags === null ? 'unknown' : 'none'}`);
   }
   if (observation.place_guess) {
     lines.push('**Observer’s locality text:**');
@@ -722,8 +784,11 @@ export function renderObservation(observation: ObservationOutput, arrayOffset = 
     lines.push('### Annotations');
     if (observation.annotations.length === 0) lines.push('_none_');
     for (const annotation of observation.annotations) {
+      const score = annotation.vote_score;
+      const status =
+        score !== null && score < 0 ? ' (voted down, ignored by positive annotation filters)' : '';
       lines.push(
-        `- **${inlineText(annotation.attribute ?? 'undecoded attribute')}** = ${inlineText(annotation.value ?? 'undecoded value')} (term_id ${annotation.attribute_id}, term_value_id ${annotation.value_id}) — by ${inlineText(annotation.by ?? 'unknown')}`,
+        `- **${inlineText(annotation.attribute ?? 'undecoded attribute')}** = ${inlineText(annotation.value ?? 'undecoded value')} (term_id ${annotation.attribute_id}, term_value_id ${annotation.value_id}) — by ${inlineText(annotation.by ?? 'unknown')} · vote score ${score ?? 'unknown'}${status}`,
       );
     }
   }

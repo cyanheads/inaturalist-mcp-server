@@ -13,6 +13,12 @@ import {
   radiusClampNotice,
 } from '@/mcp-server/tools/limit-policy.js';
 import {
+  exclusionGuidance,
+  exclusionShape,
+  exclusionTrailer,
+  resolveExclusions,
+} from '@/mcp-server/tools/observation-exclusions.js';
+import {
   annotationFilterNotice,
   annotationMembershipNotice,
   areaInputShape,
@@ -46,6 +52,7 @@ export const inaturalistGetLeaderboard = tool('inaturalist_get_leaderboard', {
   annotations: { readOnlyHint: true, openWorldHint: true },
 
   input: z.object({
+    ...exclusionShape,
     kind: z
       .enum(['observers', 'identifiers'])
       .describe(
@@ -118,6 +125,7 @@ export const inaturalistGetLeaderboard = tool('inaturalist_get_leaderboard', {
   enrichment: {
     applied_filters: z
       .object({
+        ...exclusionShape,
         quality_grade: z.array(z.string()).describe('Identification tiers actually searched.'),
         captive: z
           .boolean()
@@ -137,11 +145,19 @@ export const inaturalistGetLeaderboard = tool('inaturalist_get_leaderboard', {
   enrichmentTrailer: {
     applied_filters: {
       render: (filters) =>
-        `**Applied filters:** quality_grade ${filters.quality_grade.join(', ')} · captive: ${filters.captive}`,
+        `**Applied filters:** quality_grade ${filters.quality_grade.join(', ')} · captive: ${filters.captive}${exclusionTrailer(filters)}`,
     },
   },
 
   errors: [
+    {
+      reason: 'unknown_term_id',
+      code: JsonRpcErrorCode.ValidationError,
+      when: 'without_term_id is absent from the published annotation attributes.',
+      recovery:
+        'Choose an attribute ID from inaturalist_list_reference topic controlled_terms or omit without_term_id.',
+      thrownBy: 'service',
+    },
     {
       reason: 'unpaired_annotation_value',
       code: JsonRpcErrorCode.ValidationError,
@@ -203,7 +219,7 @@ export const inaturalistGetLeaderboard = tool('inaturalist_get_leaderboard', {
     {
       reason: 'unknown_taxon_id',
       code: JsonRpcErrorCode.ValidationError,
-      when: 'iNaturalist answered 422 because the taxon_id does not exist.',
+      when: 'The taxon_id or an ID in without_taxon_id does not exist.',
       recovery:
         'Resolve the organism name with inaturalist_resolve_name and pass the taxon id it returns.',
       thrownBy: 'service',
@@ -260,7 +276,10 @@ export const inaturalistGetLeaderboard = tool('inaturalist_get_leaderboard', {
       per_page: applied,
     };
     const radiusNotice = radiusClampNotice(area.radiusClamp, ctx, 'inaturalist_get_leaderboard');
+    const service = getINaturalistService();
+    const exclusions = await resolveExclusions(input, service, ctx);
     const params: QueryParams & { page: number; per_page: number } = {
+      ...exclusions.params,
       ...annotation.value,
       month: input.month,
       captive: input.captive,
@@ -275,12 +294,9 @@ export const inaturalistGetLeaderboard = tool('inaturalist_get_leaderboard', {
 
     ctx.log.info('Ranking a leaderboard', { kind: input.kind, perPage: input.per_page });
 
-    const service = getINaturalistService();
     const { total, entries } = await service.getLeaderboard(input.kind, params, ctx);
     const taxonNotice = await taxonStatusNotice(input.taxon_id, ctx);
-    const terms = input.term_id?.length
-      ? await service.getControlledTermsSupplemental(ctx)
-      : undefined;
+    const terms = await exclusions.membershipTerms();
     const membershipNotice = annotationMembershipNotice(input, terms);
     const leadNotices = [
       limitNotice,
@@ -288,6 +304,7 @@ export const inaturalistGetLeaderboard = tool('inaturalist_get_leaderboard', {
       emptyFilterNotice(input),
       annotationFilterNotice(input),
       membershipNotice,
+      exclusions.notice,
       captiveCohortNotice(input),
       taxonNotice,
     ]
@@ -298,7 +315,11 @@ export const inaturalistGetLeaderboard = tool('inaturalist_get_leaderboard', {
     // these three as required, and `ctx.enrich.truncated` below overwrites them
     // on the one path where the page actually filled.
     ctx.enrich({
-      applied_filters: { quality_grade: input.quality_grade, captive: requestedInput.captive },
+      applied_filters: {
+        ...exclusions.params,
+        quality_grade: input.quality_grade,
+        captive: requestedInput.captive,
+      },
       truncated: false,
       shown: entries.length,
       cap: input.per_page,
@@ -329,7 +350,9 @@ export const inaturalistGetLeaderboard = tool('inaturalist_get_leaderboard', {
           input.captive === undefined
             ? undefined
             : 'Set captive to null to include both wild and captive observations.';
-        ctx.enrich.notice([leadNotices, lead, guidance, cohort].filter(Boolean).join(' '));
+        ctx.enrich.notice(
+          [leadNotices, lead, guidance, exclusionGuidance(input), cohort].filter(Boolean).join(' '),
+        );
       }
       return { kind: input.kind, count_metric: countMetric, total_results: total, entries };
     }

@@ -6,12 +6,23 @@
 
 import { tool, z } from '@cyanheads/mcp-ts-core';
 import { JsonRpcErrorCode } from '@cyanheads/mcp-ts-core/errors';
+import { EstablishmentMeansSchema, establishmentLine } from '@/mcp-server/tools/establishment.js';
 import {
   applyLimit,
   LIMIT_CAPS,
   limitSchema,
   radiusClampNotice,
 } from '@/mcp-server/tools/limit-policy.js';
+import {
+  namePreferenceInputShape,
+  namePreferenceParams,
+} from '@/mcp-server/tools/name-preferences.js';
+import {
+  exclusionGuidance,
+  exclusionShape,
+  exclusionTrailer,
+  resolveExclusions,
+} from '@/mcp-server/tools/observation-exclusions.js';
 import {
   annotationFilterNotice,
   annotationMembershipNotice,
@@ -35,6 +46,7 @@ import {
 } from '@/mcp-server/tools/observation-filters.js';
 import { inlineText, PhotoSchema, renderPhoto } from '@/mcp-server/tools/observation-record.js';
 import { taxonStatusNotice } from '@/mcp-server/tools/taxon-status-notice.js';
+import { GROUPS, TREE_LEAF_LIMIT } from '@/services/inaturalist/group-counts.js';
 import {
   getINaturalistService,
   type QueryParams,
@@ -55,6 +67,7 @@ const SpeciesSchema = z
       ),
     name: z.string().nullable().describe('Scientific name.'),
     common_name: z.string().nullable().describe('Preferred common name, when one is recorded.'),
+    establishment_means: EstablishmentMeansSchema,
     rank: z.string().nullable().describe('Taxonomic rank, e.g. "species".'),
     iconic_taxon_name: z
       .string()
@@ -67,13 +80,32 @@ const SpeciesSchema = z
   })
   .describe('One leaf taxon and how often it was recorded in the requested area and period.');
 
+const GroupSchema = z
+  .object({
+    position: SpeciesSchema.shape.position,
+    taxon_id: SpeciesSchema.shape.taxon_id,
+    name: SpeciesSchema.shape.name,
+    common_name: SpeciesSchema.shape.common_name,
+    observation_count: z
+      .number()
+      .describe('Matching observations assigned to this group, including direct identifications.'),
+    leaf_taxon_count: z
+      .number()
+      .describe(
+        'Distinct leaf taxa in this group, including hybrids and coarser leaves, with subspecies rolled up. Iconic totals are calculated independently within each group.',
+      ),
+  })
+  .describe('One group at its absolute position in the observation ranking.');
+
 export const inaturalistGetSpeciesCounts = tool('inaturalist_get_species_counts', {
   description:
     'Rank leaf taxa recorded in an area and period, most-observed first. Includes hybrids and coarser identifications; subspecies roll up to their species. An area is given in exactly one form: place_id, the lat/lng/radius triple in kilometres, or a four-corner bounding box. Narrow to a clade by passing taxon_id, e.g. the birds of a park, or to one observer or one project by user_id, user_login, or project_id. Use ident_taxon_id to require every listed taxon among current, non-hidden identifications before ranking. Leaf counts need not sum to the observation total. Both values of expected_nearby exclude unscored observations. Omit it to include them. Defaults to research-grade, wild-only records and echoes those defaults back. For the most active people rather than the most recorded taxa, use inaturalist_get_leaderboard.',
   annotations: { readOnlyHint: true, openWorldHint: true },
 
   input: z.object({
+    ...exclusionShape,
     ...areaInputShape,
+    ...namePreferenceInputShape,
     taxon_id: z
       .number()
       .int()
@@ -88,6 +120,9 @@ export const inaturalistGetSpeciesCounts = tool('inaturalist_get_species_counts'
     ...userActivityInputShape,
     ...taxonStatusInputShape,
     ...monthInputShape,
+    group_by: blankAsUnset(z.enum(GROUPS).optional()).describe(
+      `Rank iconic groups or exact taxonomic ranks by observation count instead of listing leaves. Order, family and genus support up to ${TREE_LEAF_LIMIT} leaf taxa. Omit unobserved_by_user_id when grouping.`,
+    ),
     rank: blankAsUnset(z.enum(RANKS).optional()).describe(
       'Exact identification rank. Unlike hrank/lrank, species does not also select hybrid.',
     ),
@@ -95,7 +130,7 @@ export const inaturalistGetSpeciesCounts = tool('inaturalist_get_species_counts'
     per_page: limitSchema(
       LIMIT_CAPS.speciesCounts,
       25,
-      'Taxa per page. Raise page to continue the ranking.',
+      'Taxa or groups per page. Raise page to continue the ranking.',
     ),
   }),
 
@@ -103,18 +138,32 @@ export const inaturalistGetSpeciesCounts = tool('inaturalist_get_species_counts'
     total_results: z
       .number()
       .describe(
-        'How many taxa match. An estimate over a live index — it drifts between calls seconds apart.',
+        'Number of matching leaf taxa, or groups when group_by is supplied. Counts can drift between calls on the live index.',
       ),
     species: z
       .array(SpeciesSchema)
       .describe(
-        'The taxa, ranked by observation_count, most-observed first, each at its absolute position.',
+        'Leaf taxa ranked by observation_count at their absolute positions. Empty for group_by.',
+      ),
+    group_by: z.enum(GROUPS).optional().describe('Grouping used for this ranking, when requested.'),
+    groups: z
+      .array(GroupSchema)
+      .optional()
+      .describe(
+        'Groups by descending observation count, then ascending taxon ID. Only returned with group_by.',
+      ),
+    ungrouped_observation_count: z
+      .number()
+      .optional()
+      .describe(
+        'Estimated number of matching observations outside every group across the full ranking, including records with no taxon. Only returned with group_by.',
       ),
   }),
 
   enrichment: {
     applied_filters: z
       .object({
+        ...exclusionShape,
         quality_grade: z.array(z.string()).describe('Identification tiers actually searched.'),
         captive: z.boolean().describe('Captive-only when true, wild-only when false.'),
       })
@@ -137,11 +186,33 @@ export const inaturalistGetSpeciesCounts = tool('inaturalist_get_species_counts'
   enrichmentTrailer: {
     applied_filters: {
       render: (filters) =>
-        `**Applied filters:** quality_grade ${filters.quality_grade.join(', ')} · captive: ${filters.captive}`,
+        `**Applied filters:** quality_grade ${filters.quality_grade.join(', ')} · captive: ${filters.captive}${exclusionTrailer(filters)}`,
     },
   },
 
   errors: [
+    {
+      reason: 'group_cohort_too_large',
+      code: JsonRpcErrorCode.ValidationError,
+      when: 'The filtered cohort exceeds the grouping limit for order, family or genus.',
+      recovery: 'Narrow the area, period or taxon, or choose iconic_taxon.',
+      thrownBy: 'service',
+    },
+    {
+      reason: 'incompatible_grouping',
+      code: JsonRpcErrorCode.ValidationError,
+      when: 'group_by was supplied with unobserved_by_user_id.',
+      recovery:
+        'Omit unobserved_by_user_id to group counts or omit group_by to rank unseen leaf taxa.',
+    },
+    {
+      reason: 'unknown_term_id',
+      code: JsonRpcErrorCode.ValidationError,
+      when: 'without_term_id is absent from the published annotation attributes.',
+      recovery:
+        'Choose an attribute ID from inaturalist_list_reference topic controlled_terms or omit without_term_id.',
+      thrownBy: 'service',
+    },
     {
       reason: 'inverted_rank_range',
       code: JsonRpcErrorCode.ValidationError,
@@ -152,7 +223,7 @@ export const inaturalistGetSpeciesCounts = tool('inaturalist_get_species_counts'
     {
       reason: 'unknown_place_id',
       code: JsonRpcErrorCode.ValidationError,
-      when: 'iNaturalist answered 422 because place_id does not exist.',
+      when: 'iNaturalist does not recognize place_id or names_place_id.',
       recovery: 'Find the area with inaturalist_find_places and pass the place id it returns.',
       thrownBy: 'service',
     },
@@ -187,7 +258,7 @@ export const inaturalistGetSpeciesCounts = tool('inaturalist_get_species_counts'
     {
       reason: 'unknown_taxon_id',
       code: JsonRpcErrorCode.ValidationError,
-      when: 'iNaturalist answered 422 because the taxon_id does not exist.',
+      when: 'The taxon_id or an ID in without_taxon_id does not exist.',
       recovery:
         'Resolve the organism name with inaturalist_resolve_name and pass the taxon id it returns.',
       thrownBy: 'service',
@@ -220,6 +291,12 @@ export const inaturalistGetSpeciesCounts = tool('inaturalist_get_species_counts'
   ],
 
   async handler(requestedInput, ctx) {
+    if (requestedInput.group_by && requestedInput.unobserved_by_user_id !== undefined) {
+      throw ctx.fail(
+        'incompatible_grouping',
+        'The grouping endpoints count unseen taxa differently from the leaf ranking.',
+      );
+    }
     const area = resolveArea(requestedInput);
     if (!area.ok) {
       throw ctx.fail('invalid_geography', area.message);
@@ -256,7 +333,11 @@ export const inaturalistGetSpeciesCounts = tool('inaturalist_get_species_counts'
       per_page: applied,
     };
 
+    const service = getINaturalistService();
+    const exclusions = await resolveExclusions(input, service, ctx);
     const params: QueryParams & { page: number; per_page: number } = {
+      ...namePreferenceParams(input),
+      ...exclusions.params,
       ...area.value,
       ...annotation.value,
       ...dates.value,
@@ -284,20 +365,39 @@ export const inaturalistGetSpeciesCounts = tool('inaturalist_get_species_counts'
     const hasArea = Object.keys(area.value).length > 0;
     ctx.log.info('Ranking taxa for an area', { perPage: input.per_page, hasArea });
 
-    const service = getINaturalistService();
-    const { total, species } = await service.getSpeciesCounts(params, ctx);
+    const ranking = input.group_by
+      ? await service.getGroupCounts(input.group_by, params, ctx)
+      : await service.getSpeciesCounts(params, ctx);
+    const { total } = ranking;
+    const rows = 'groups' in ranking ? ranking.groups : ranking.species;
+    const noun = input.group_by ? 'groups' : 'taxa';
+    const output =
+      'groups' in ranking
+        ? {
+            total_results: total,
+            species: [],
+            groups: ranking.groups,
+            group_by: input.group_by,
+            ungrouped_observation_count: ranking.ungrouped_observation_count,
+          }
+        : { total_results: total, species: ranking.species };
     const radiusNotice = radiusClampNotice(area.radiusClamp, ctx, 'inaturalist_get_species_counts');
     const taxonNotice = await taxonStatusNotice(input.taxon_id, ctx);
-    const terms = input.term_id?.length
-      ? await service.getControlledTermsSupplemental(ctx)
-      : undefined;
+    const terms = await exclusions.membershipTerms();
     const membershipNotice = annotationMembershipNotice(input, terms);
     const leadNotices = [
+      input.group_by
+        ? 'Ungrouped observations are estimated from independently refreshed totals and can drift.'
+        : undefined,
+      input.group_by === 'iconic_taxon'
+        ? 'Iconic leaf counts are computed within each group and may undercount very broad cohorts.'
+        : undefined,
       clampNotice,
       radiusNotice,
       emptyFilterNotice(input),
       annotationFilterNotice(input),
       membershipNotice,
+      exclusions.notice,
       captiveCohortNotice(input),
       taxonNotice,
     ]
@@ -308,60 +408,86 @@ export const inaturalistGetSpeciesCounts = tool('inaturalist_get_species_counts'
     // these three as required, and `ctx.enrich.truncated` below overwrites them
     // on the one path where the page actually filled.
     ctx.enrich({
-      applied_filters: { quality_grade: input.quality_grade, captive: input.captive },
+      applied_filters: {
+        ...exclusions.params,
+        quality_grade: input.quality_grade,
+        captive: input.captive,
+      },
       truncated: false,
-      shown: species.length,
+      shown: rows.length,
       cap: input.per_page,
     });
 
-    if (species.length === 0) {
+    if (rows.length === 0) {
       if (total > 0) {
+        ctx.enrich.notice(
+          [leadNotices, emptyPageNotice({ page: input.page, perPage: input.per_page, total, noun })]
+            .filter(Boolean)
+            .join(' '),
+        );
+      } else if ('groups' in ranking && ranking.ungrouped_observation_count > 0) {
         ctx.enrich.notice(
           [
             leadNotices,
-            emptyPageNotice({ page: input.page, perPage: input.per_page, total, noun: 'taxa' }),
+            `No matching observations belong to a group at ${input.group_by}. Choose another group_by or omit it to list leaf taxa.`,
           ]
             .filter(Boolean)
             .join(' '),
         );
       } else {
-        const lead = 'No taxa recorded for those filters.';
+        const lead = input.group_by
+          ? 'No observations match those filters.'
+          : 'No taxa recorded for those filters.';
         const guidance = wideningGuidance(input, hasArea, {
           suppressAnnotationCheck: membershipNotice !== undefined,
         });
-        ctx.enrich.notice([leadNotices, lead, guidance].filter(Boolean).join(' '));
+        ctx.enrich.notice(
+          [leadNotices, lead, guidance, exclusionGuidance(input)].filter(Boolean).join(' '),
+        );
       }
-      return { total_results: total, species };
+      return output;
     }
 
-    if (species.length >= input.per_page && input.page * input.per_page < total) {
+    if (rows.length >= input.per_page && input.page * input.per_page < total) {
       // The last count on a descending page bounds subsequent pages only.
-      const ceiling = species.at(-1)?.observation_count;
+      const ceiling = rows.at(-1)?.observation_count;
       ctx.enrich.truncated({
-        shown: species.length,
+        shown: rows.length,
         cap: input.per_page,
         ...(ceiling === undefined ? {} : { ceiling }),
         guidance: [
           leadNotices,
           input.per_page === LIMIT_CAPS.speciesCounts
-            ? `${total} taxa match. Raise page to walk further down the ranking.`
-            : `${total} taxa match. Raise page to walk further down the ranking, or raise per_page (max ${LIMIT_CAPS.speciesCounts}).`,
+            ? `${total} ${noun} match. Raise page to walk further down the ranking.`
+            : `${total} ${noun} match. Raise page to walk further down the ranking, or raise per_page (max ${LIMIT_CAPS.speciesCounts}).`,
         ]
           .filter(Boolean)
           .join(' '),
       });
     } else if (leadNotices) ctx.enrich.notice(leadNotices);
 
-    return { total_results: total, species };
+    return output;
   },
 
   format: (result) => {
-    const lines: string[] = [`**total_results:** ${result.total_results} taxa`];
+    const lines: string[] = [];
+    if (result.groups) {
+      lines.push(
+        `**total_results:** ${result.total_results} groups · **group_by:** ${result.group_by} · **ungrouped_observation_count:** ${result.ungrouped_observation_count}`,
+      );
+      for (const group of result.groups) {
+        lines.push(
+          '',
+          `${group.position}. **${inlineText(group.common_name ?? 'no common name')}** (*${inlineText(group.name ?? 'name not recorded')}*) — ${group.observation_count} observations · ${group.leaf_taxon_count} leaf taxa · taxon_id ${group.taxon_id}`,
+        );
+      }
+    } else lines.push(`**total_results:** ${result.total_results} taxa`);
     for (const species of result.species) {
       lines.push(
         '',
         `${species.position}. **${inlineText(species.common_name ?? 'no common name')}** (*${inlineText(species.name ?? 'name not recorded')}*) — ${species.observation_count} observations · ${inlineText(species.rank ?? 'rank not recorded')} · ${inlineText(species.iconic_taxon_name ?? 'no iconic group')} · taxon_id ${species.taxon_id}`,
       );
+      lines.push(...establishmentLine(species.establishment_means));
       if (species.photo) lines.push(...renderPhoto(species.photo, 'Photo'));
     }
     return [{ type: 'text', text: lines.join('\n') }];

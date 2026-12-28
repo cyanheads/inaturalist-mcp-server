@@ -117,6 +117,8 @@ export function createFakeService(): FakeINaturalistService {
     searchIdentifications: vi.fn(),
     identificationCategories: vi.fn(),
     getObservations: vi.fn(),
+    getExcludedTaxa: vi.fn(),
+    getGroupCounts: vi.fn(),
     getSpeciesCounts: vi.fn(),
     getHistogram: vi.fn(),
     getAnnotationSeries: vi.fn(),

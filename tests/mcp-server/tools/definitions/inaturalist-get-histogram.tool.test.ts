@@ -5,6 +5,7 @@
  * @module tests/mcp-server/tools/definitions/inaturalist-get-histogram.tool.test
  */
 
+import { deepStrictEqual } from 'node:assert/strict';
 import { z } from '@cyanheads/mcp-ts-core';
 import { JsonRpcErrorCode, McpError } from '@cyanheads/mcp-ts-core/errors';
 import { validateDefinitions } from '@cyanheads/mcp-ts-core/linter';
@@ -1096,18 +1097,28 @@ describe('bucket cap', () => {
     },
   );
 
-  it('walks 3 pages (>50,000 buckets) with an accurate middle-page slice notice and 1 upstream request', async () => {
-    const rawDay: Record<string, number> = {};
+  // Build the long calendar with native Date, before tests install the simulated clock.
+  const dailySeries = (() => {
     const startMs = Date.parse('1870-01-01T00:00:00Z');
-    for (let i = 0; i < 55_000; i++) {
-      const key = new Date(startMs + i * 86_400_000).toISOString().slice(0, 10);
-      rawDay[key] = 1;
-    }
-    const allKeys = Object.keys(rawDay);
+    const keys = Array.from({ length: 55_000 }, (_, i) =>
+      new Date(startMs + i * 86_400_000).toISOString().slice(0, 10),
+    );
+    const day = Object.fromEntries(keys.map((key) => [key, 1]));
+    return { keys, payload: JSON.stringify({ total_results: 55_000, results: { day } }) };
+  })();
+
+  it('walks 3 pages (>50,000 buckets) with an accurate middle-page slice notice and 1 upstream request', async () => {
+    const { keys: allKeys, payload } = dailySeries;
     const http = createFetchMock([
       {
-        match: /api\.inaturalist\.org\/v1\/observations\/histogram\?/,
-        respond: () => Response.json({ total_results: 55_000, results: { day: rawDay } }),
+        match: (request) => {
+          const url = new URL(request.url);
+          return (
+            url.origin === 'https://api.inaturalist.org' &&
+            url.pathname === '/v1/observations/histogram'
+          );
+        },
+        respond: () => new Response(payload, { headers: { 'Content-Type': 'application/json' } }),
       },
     ]);
     vi.mocked(getINaturalistService).mockReturnValue(
@@ -1177,7 +1188,7 @@ describe('bucket cap', () => {
         ...page2.output.buckets,
         ...page3.output.buckets,
       ].map((b) => b.key);
-      expect(walkedKeys).toEqual(allKeys);
+      deepStrictEqual(walkedKeys, allKeys);
     } finally {
       http.restore();
     }

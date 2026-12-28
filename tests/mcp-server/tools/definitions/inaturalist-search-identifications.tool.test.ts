@@ -764,6 +764,8 @@ it('round-trips special characters in taxon_change.type, observer, and place_gue
 
 it('documents that current false includes taxon-change replacements on tool and field descriptions', () => {
   expect(tool.description).toContain('taxon change');
+  expect(tool.description).toContain('taxon_active false for proposals on retired taxa');
+  expect(tool.description).toContain('is_change true selects the proposals a taxon change added');
   expect(tool.input.shape.current.description).toContain('taxon change');
   expect(tool.input.shape.is_change.description).toContain('taxon change');
   expect(tool.input.shape.taxon_active.description).toContain('active');

@@ -4,6 +4,7 @@
  * @module services/inaturalist/types
  */
 
+import type { projectCandidate, RawProject } from './project-candidate.js';
 import type { IucnCode, QualityGrade } from './vocabularies.js';
 
 /**
@@ -42,12 +43,22 @@ export type RawSound = {
 
 /** Annotations carry no labels — only the id pair, plus a full user profile. */
 export type RawAnnotation = {
+  vote_score?: number | null;
   controlled_attribute_id?: number;
   controlled_value_id?: number;
   user?: { login?: string | null } | null;
 };
 
 export type RawTaxon = {
+  native?: boolean | null;
+  introduced?: boolean | null;
+  endemic?: boolean | null;
+  threatened?: boolean | null;
+  establishment_means?: {
+    place_id?: number | null;
+    place?: { id?: number | null; name?: string | null; display_name?: string | null } | null;
+    establishment_means?: string | null;
+  } | null;
   id?: number;
   name?: string | null;
   rank?: string | null;
@@ -121,6 +132,9 @@ export type RawObservation = {
   taxon?: RawTaxon | null;
   community_taxon?: RawTaxon | null;
   place_guess?: string | null;
+  species_guess?: string | null;
+  tags?: string[] | null;
+  faves_count?: number | null;
   location?: string | null;
   public_positional_accuracy?: number | null;
   /** Public containing place IDs indexed upstream; `[]` when the record has no public location. */
@@ -208,6 +222,7 @@ export type RawTaxonPhoto = {
 
 /** `/taxa/{id}` — 95 KB for a common species, and the only fat document here. */
 export type RawTaxonDocument = RawTaxon & {
+  names?: (Partial<TaxonName> | null)[] | null;
   extinct?: boolean;
   vision?: boolean;
   listed_taxa_count?: number | null;
@@ -253,7 +268,9 @@ export type RawSearchResult = {
   type?: string | null;
   score?: number | null;
   matches?: string[] | null;
-  record?: (RawTaxon & RawPlace & { login?: string | null; title?: string | null }) | null;
+  record?:
+    | (RawTaxon & RawPlace & RawProject & { login?: string | null; title?: string | null })
+    | null;
 };
 
 // ─── Projected domain records ─────────────────────────────────────────────────
@@ -273,6 +290,7 @@ export type ProjectedSound = {
 };
 
 export type ProjectedAnnotation = {
+  vote_score: number | null;
   attribute: string | null;
   value: string | null;
   attribute_id: number;
@@ -363,8 +381,18 @@ export type ProjectedObservation = {
   observed_at: string | null;
   created_at: string | null;
   updated_at: string | null;
-  taxon: TaxonSummary | null;
+  taxon:
+    | (TaxonSummary & {
+        native: boolean | null;
+        introduced: boolean | null;
+        endemic: boolean | null;
+        threatened: boolean | null;
+      })
+    | null;
   place_guess: string | null;
+  species_guess: string | null;
+  tags: string[] | null;
+  faves_count: number | null;
   coordinate: Coordinate | null;
   obscured: boolean;
   geoprivacy: string | null;
@@ -474,10 +502,11 @@ export type ConservationStatus = {
 
 /**
  * The projected taxon profile. The flat scalars are the `summary` section for
- * overflow accounting; the five object and array keys below them are the
- * sections an agent can name in a re-call.
+ * overflow accounting. The names list and exact listing are opt-in.
  */
 export type ProjectedTaxonDocument = {
+  names?: TaxonName[] | null;
+  establishment?: { place_id: number; place: string | null; means: string | null };
   id: number;
   name: string | null;
   rank: string | null;
@@ -503,8 +532,17 @@ export type ProjectedTaxonDocument = {
   };
 };
 
+/** An upstream name in source order, including unaccepted scientific names. */
+type TaxonName = {
+  name: string | null;
+  locale: string | null;
+  lexicon: string | null;
+  is_valid: boolean | null;
+};
+
 /** One ranked species row from `/observations/species_counts`. */
 export type SpeciesCount = {
+  establishment_means?: string | null;
   /** Absolute place in the ranking, counted from page 1. */
   position: number;
   taxon_id: number;
@@ -521,6 +559,7 @@ export type SpeciesCount = {
  * observations carrying current, non-hidden identifications of both taxa.
  */
 export type SimilarSpecies = {
+  establishment_means?: string | null;
   taxon_id: number;
   name: string | null;
   common_name: string | null;
@@ -559,7 +598,7 @@ export type AnnotationSeries = {
 /** Which record kind a `/search` hit or a taxon autocomplete hit resolved to. */
 export type CandidateKind = 'taxon' | 'place' | 'project' | 'user';
 
-export type ResolvedCandidate = {
+export type ResolvedCandidate = ReturnType<typeof projectCandidate> & {
   kind: CandidateKind;
   id: number;
   name: string | null;

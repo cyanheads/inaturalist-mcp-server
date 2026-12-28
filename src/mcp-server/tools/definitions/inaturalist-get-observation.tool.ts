@@ -13,6 +13,10 @@ import {
   limitSchema,
   recordClamp,
 } from '@/mcp-server/tools/limit-policy.js';
+import {
+  namePreferenceInputShape,
+  namePreferenceParams,
+} from '@/mcp-server/tools/name-preferences.js';
 import { ObservationSchema, renderObservation } from '@/mcp-server/tools/observation-record.js';
 import { getINaturalistService } from '@/services/inaturalist/inaturalist-service.js';
 import { THREAD_ENTRY_BUDGET, threadCap } from '@/services/inaturalist/projections.js';
@@ -79,6 +83,7 @@ export const inaturalistGetObservation = tool('inaturalist_get_observation', {
   annotations: { readOnlyHint: true, idempotentHint: true, openWorldHint: true },
 
   input: z.object({
+    ...namePreferenceInputShape,
     observation_id: z
       .array(z.number().int().min(1))
       .min(1)
@@ -162,6 +167,15 @@ export const inaturalistGetObservation = tool('inaturalist_get_observation', {
 
   errors: [
     {
+      reason: 'unknown_place_id',
+      code: JsonRpcErrorCode.ValidationError,
+      when: 'iNaturalist does not recognize names_place_id.',
+      recovery:
+        'Look up the place with inaturalist_find_places and retry with a valid names_place_id.',
+      retryable: false,
+      thrownBy: 'service',
+    },
+    {
       reason: 'not_found',
       code: JsonRpcErrorCode.NotFound,
       when: 'None of the attempted ids resolved to an observation and no deferred ids remain.',
@@ -209,7 +223,7 @@ export const inaturalistGetObservation = tool('inaturalist_get_observation', {
       attempted,
       include,
       ctx,
-      { arrayOffset, arrayLimit },
+      { arrayOffset, arrayLimit, ...namePreferenceParams(input) },
     );
 
     if (observations.length === 0 && deferred.length === 0) {

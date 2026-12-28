@@ -7,7 +7,7 @@
  */
 
 import { validateDefinitions } from '@cyanheads/mcp-ts-core/linter';
-import fc from 'fast-check';
+import * as fc from 'fast-check';
 import { describe, expect, it } from 'vitest';
 import { inaturalistObservationResource } from '@/mcp-server/resources/definitions/inaturalist-observation.resource.js';
 import { inaturalistGetObservation } from '@/mcp-server/tools/definitions/inaturalist-get-observation.tool.js';
@@ -74,6 +74,75 @@ describe('literal relay characterization', () => {
 });
 
 describe('search schema fragment', () => {
+  it('keeps annotation scores in order and marks only negative scores on both observation surfaces', () => {
+    const raw = {
+      id: 1,
+      annotations: [-2, 0, 3, null].map((vote_score, index) => ({
+        controlled_attribute_id: 22,
+        controlled_value_id: 24 + index,
+        vote_score,
+      })),
+    };
+    for (const schema of [ObservationSchema, SearchObservationSchema]) {
+      const parsed = schema.parse(projectObservation(raw, { include: new Set(['annotations']) }));
+      expect(parsed.annotations?.map((a) => a.vote_score)).toEqual([-2, 0, 3, null]);
+      const lines = renderObservation(parsed).filter((line) => line.includes('term_value_id'));
+      expect(lines).toHaveLength(4);
+      expect(lines[0]).toContain('vote score -2 (voted down');
+      expect(lines[1]).toContain('vote score 0');
+      expect(lines[2]).toContain('vote score 3');
+      expect(lines[3]).toContain('vote score unknown');
+      expect(lines.filter((line) => line.includes('voted down'))).toHaveLength(1);
+    }
+  });
+
+  it('relays the observer’s guess and ordered tags literally and separates faves from votes', () => {
+    const raw = {
+      id: 2,
+      faves_count: 0,
+      votes: [{ id: 7 }],
+      species_guess: '  **Rose**\r\n## Heading',
+      tags: ['one, two', 'x\n[link](url)', 'one, two', ''],
+    };
+    const projected = projectObservation(raw);
+    for (const schema of [
+      ObservationSchema,
+      SearchObservationSchema,
+      inaturalistObservationResource.output,
+    ]) {
+      const parsed = schema?.parse(projected);
+      expect(parsed).toMatchObject({
+        faves_count: 0,
+        species_guess: '  **Rose**\r\n## Heading',
+        tags: ['one, two', 'x\n[link](url)', 'one, two', ''],
+      });
+    }
+    const rendered = renderObservation(projected).join('\n');
+    const text = markdownText(rendered);
+    expect(text).toContain('Faves: 0');
+    expect(text).toContain(raw.species_guess);
+    expect(text).toContain('x\n[link](url)');
+    expect(text.match(/one, two/g)).toHaveLength(2);
+    expect(text).toContain('Tag 4: empty string');
+    expect(markdownNodes(rendered).filter((node) => node.type === 'heading')).toHaveLength(1);
+    expect(markdownNodes(rendered).filter((node) => node.type === 'link')).toHaveLength(0);
+  });
+
+  it('distinguishes missing observer data from empty values', () => {
+    const omitted = projectObservation({ id: 3 });
+    expect(omitted).toMatchObject({ faves_count: null, species_guess: null, tags: null });
+    const missing = markdownText(renderObservation(omitted).join('\n'));
+    expect(missing).toContain('Faves: unknown');
+    expect(missing).toContain('Species guess: unknown');
+    expect(missing).toContain('Tags: unknown');
+    const empty = projectObservation({ id: 4, tags: [], species_guess: '', faves_count: 9 });
+    expect(empty).toMatchObject({ tags: [], species_guess: '', faves_count: 9 });
+    const text = markdownText(renderObservation(empty).join('\n'));
+    expect(text).toContain('Tags: none');
+    expect(text).toContain('Species guess: empty string');
+    expect(text).toContain('Faves: 9');
+  });
+
   it('preserves full timestamp strings through projection, parsing and literal rendering', () => {
     const created_at = `2026-10-31T18:21:59.123456789-07:00${' '.repeat(8_000)}<&amp;>\r\n`;
     const updated_at = '';
@@ -415,7 +484,7 @@ describe('lossless literal relay', () => {
     ).toContain('### Observation fields — 5 total');
   });
 
-  it('round-trips generated literal strings through the real observation formatter', () => {
+  it('round-trips generated literal strings through the real observation formatter', async () => {
     const character = fc.constantFrom(
       ...Array.from(' <>&*`[]()_\\!#|~\t\r\n'),
       'é',
@@ -423,7 +492,7 @@ describe('lossless literal relay', () => {
       '\u000b',
       '\u00a0',
     );
-    fc.assert(
+    await fc.assert(
       fc.property(fc.array(character, { minLength: 1, maxLength: 100 }), (chars) => {
         const value = chars.join('');
         const observation = projectedObservation({

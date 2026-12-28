@@ -53,6 +53,50 @@ afterEach(() => {
   vi.useRealTimers();
 });
 
+describe('project search projection', () => {
+  const project = {
+    id: 263462,
+    title: 'City Nature Challenge 2026',
+    slug: 'city-nature-challenge-2026',
+    project_type: 'umbrella',
+    search_parameters: [{ field: 'project_id', value: [1, 2] }],
+    description: 'City <b>challenge</b>',
+  };
+
+  it('preserves scored title and slug without loading a profile or exposing HTML', async () => {
+    const http = createFetchMock([
+      {
+        match: /\/search\?/,
+        respond: () => Response.json({ results: [{ type: 'Project', score: 4, record: project }] }),
+      },
+    ]);
+    http.install();
+    try {
+      const result = await newService().searchRecords(
+        { q: 'City', limit: 10 },
+        createMockContext(),
+      );
+      expect(result.candidates[0]).toMatchObject({
+        kind: 'project',
+        id: 263462,
+        name: 'City Nature Challenge 2026',
+        slug: 'city-nature-challenge-2026',
+        score: 4,
+      });
+      expect(result.candidates[0]).not.toHaveProperty('description');
+      expect(http.calls).toHaveLength(1);
+      expect(result.candidates[0]).toMatchObject({
+        project_type: 'umbrella',
+        subproject_count: 2,
+        criteria: [],
+        url: 'https://www.inaturalist.org/projects/city-nature-challenge-2026',
+      });
+    } finally {
+      http.restore();
+    }
+  });
+});
+
 describe('parameter allowlist', () => {
   it.each(['observations', 'observations/species_counts'] as const)(
     'keeps the assigned taxon independent and rejects the any-identification parameter on %s',
@@ -2426,6 +2470,7 @@ describe('name resolution field mapping', () => {
           id: 5,
           name: 'City Nature Challenge',
           slug: 'cnc',
+          url: 'https://www.inaturalist.org/projects/cnc',
           matched_term: 'City Nature Challenge',
           score: 3.25,
         },

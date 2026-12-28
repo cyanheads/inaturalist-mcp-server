@@ -211,13 +211,14 @@ export function decodeAnnotations(
       value: index?.values.get(`${attributeId}|${valueId}`) ?? null,
       attribute_id: attributeId,
       value_id: valueId,
+      vote_score: annotation.vote_score ?? null,
       by: annotation.user?.login ?? null,
     });
   }
   return out;
 }
 
-/** The five-field taxon slice an observation record carries. */
+/** The five fields shared by assigned, proposed and community identifications. */
 export function projectTaxonSummary(raw: RawTaxon | null | undefined): TaxonSummary | null {
   if (!raw || typeof raw.id !== 'number') return null;
   return {
@@ -432,7 +433,7 @@ function qualityMetrics(votes: RawObservation['quality_metrics']) {
  * by default and relayed verbatim from upstream's public `place_ids` when
  * requested (`[]` when absent or empty). Everything else — the `non_owner_ids`
  * near-duplicate of `identifications`, the full 22-key `user` profile,
- * `geojson`, votes, faves, flags — is dropped outright. `outlinks`, the record's
+ * `geojson`, individual votes and flags — is dropped outright. `outlinks`, the record's
  * copies in external databases such as its GBIF occurrence, is relayed in
  * upstream order on every record.
  *
@@ -464,6 +465,7 @@ export function projectObservation(
     ? projectThread(raw.comments, projectComment, options.arrayPage)
     : undefined;
   const fields = options.detail ? projectObservationFields(raw.ofvs, options.arrayPage) : undefined;
+  const assigned = projectTaxonSummary(raw.taxon);
 
   return {
     id: raw.id ?? 0,
@@ -473,8 +475,19 @@ export function projectObservation(
     observed_at: raw.time_observed_at ?? null,
     created_at: raw.created_at ?? null,
     updated_at: raw.updated_at ?? null,
-    taxon: projectTaxonSummary(raw.taxon),
+    taxon: assigned
+      ? {
+          ...assigned,
+          native: raw.taxon?.native ?? null,
+          introduced: raw.taxon?.introduced ?? null,
+          endemic: raw.taxon?.endemic ?? null,
+          threatened: raw.taxon?.threatened ?? null,
+        }
+      : null,
     place_guess: raw.place_guess ?? null,
+    species_guess: raw.species_guess ?? null,
+    tags: raw.tags ?? null,
+    faves_count: raw.faves_count ?? null,
     coordinate: parseLocation(raw.location, raw.public_positional_accuracy),
     obscured: raw.obscured ?? false,
     geoprivacy: raw.geoprivacy ?? null,
@@ -687,9 +700,21 @@ function wikipediaUrl(url: string | null | undefined): string | null {
  */
 export function projectTaxonDocument(
   raw: RawTaxonDocument | null | undefined,
+  allNames = false,
 ): ProjectedTaxonDocument | null {
   if (!raw || typeof raw.id !== 'number') return null;
   return {
+    ...(allNames
+      ? {
+          names:
+            raw.names?.map((entry) => ({
+              name: entry?.name ?? null,
+              locale: entry?.locale ?? null,
+              lexicon: entry?.lexicon ?? null,
+              is_valid: entry?.is_valid ?? null,
+            })) ?? null,
+        }
+      : {}),
     id: raw.id,
     name: raw.name ?? null,
     rank: raw.rank ?? null,
@@ -724,15 +749,35 @@ export function projectTaxonDocument(
   };
 }
 
+/** Upstream may substitute an ancestor listing or return a flat place ID on look-alikes. */
+export function projectEstablishment(raw: RawTaxon | null | undefined, placeId: number) {
+  const listing = raw?.establishment_means;
+  const exact =
+    (listing?.place?.id ?? listing?.place_id) === placeId &&
+    (listing?.place_id == null || listing.place_id === placeId);
+  return {
+    place_id: placeId,
+    place: exact ? (listing?.place?.display_name ?? listing?.place?.name ?? null) : null,
+    means: exact ? (listing?.establishment_means ?? null) : null,
+  };
+}
+
 /**
  * One ranked species row at its absolute `position` in the ranking. The
  * upstream `count` is observations of that taxon.
  */
-export function projectSpeciesCount(raw: RawTaxonCount, position: number): SpeciesCount | null {
+export function projectSpeciesCount(
+  raw: RawTaxonCount,
+  position: number,
+  placeId?: number,
+): SpeciesCount | null {
   const record = projectTaxonRecord(raw.taxon);
   if (!record) return null;
   return {
     position,
+    ...(placeId === undefined
+      ? {}
+      : { establishment_means: projectEstablishment(raw.taxon, placeId).means }),
     taxon_id: record.id,
     name: record.name,
     common_name: record.common_name,
@@ -747,7 +792,7 @@ export function projectSpeciesCount(raw: RawTaxonCount, position: number): Speci
  * One related taxon. Preserve the public `misidentification_count` field for
  * upstream's count of observations carrying identifications of both taxa.
  */
-export function projectSimilarSpecies(raw: RawTaxonCount): SimilarSpecies | null {
+export function projectSimilarSpecies(raw: RawTaxonCount, placeId?: number): SimilarSpecies | null {
   const record = projectTaxonRecord(raw.taxon);
   if (!record) return null;
   return {
@@ -757,6 +802,9 @@ export function projectSimilarSpecies(raw: RawTaxonCount): SimilarSpecies | null
     rank: record.rank,
     observations_count: record.observations_count ?? null,
     misidentification_count: raw.count ?? 0,
+    ...(placeId === undefined
+      ? {}
+      : { establishment_means: projectEstablishment(raw.taxon, placeId).means }),
     ...(record.photo ? { photo: record.photo } : {}),
   };
 }

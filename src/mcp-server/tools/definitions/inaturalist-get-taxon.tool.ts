@@ -16,11 +16,16 @@ import {
   selectSections,
 } from '@cyanheads/mcp-ts-core/utils';
 import {
+  namePreferenceInputShape,
+  namePreferenceParams,
+} from '@/mcp-server/tools/name-preferences.js';
+import {
   renderTaxonDocument,
   TAXON_ALWAYS_KEEP,
   TAXON_SECTIONS,
   TAXON_SUMMARY_KEYS,
   TaxonDocumentSchema,
+  taxonExtras,
 } from '@/mcp-server/tools/taxon-document.js';
 import { inactiveTaxonNotice } from '@/mcp-server/tools/taxon-status-notice.js';
 import { getINaturalistService } from '@/services/inaturalist/inaturalist-service.js';
@@ -135,10 +140,18 @@ function outlineChildrenNotice(
 
 export const inaturalistGetTaxon = tool('inaturalist_get_taxon', {
   description:
-    'Fetch a taxon profile: the taxonomic path, per-authority conservation listings, the encyclopedia summary, the photo gallery, immediate children, and observation counts. Resolve a name to a taxon id with inaturalist_resolve_name first. A taxon that overflows the response budget comes back as an outline of its sections with their byte sizes, and naming those sections in a re-call returns only those. The valid section names are summary, taxonomy, children, conservation, photos, and encyclopedia. Use children_limit and children_offset to page immediate children in descending observations_count order.',
+    'Fetch a taxon profile: the taxonomic path, per-authority conservation listings, the encyclopedia summary, the photo gallery, immediate children, and observation counts. Resolve a name to a taxon id with inaturalist_resolve_name first. A taxon that overflows the response budget comes back as an outline of its sections with their byte sizes, and naming those sections in a re-call returns only those. The default sections are summary, taxonomy, children, conservation, photos, and encyclopedia. Request names explicitly for common names and scientific synonyms. Use children_limit and children_offset to page immediate children in descending observations_count order.',
   annotations: { readOnlyHint: true, idempotentHint: true, openWorldHint: true },
 
   input: z.object({
+    ...namePreferenceInputShape,
+    place_id: z
+      .int()
+      .positive()
+      .optional()
+      .describe(
+        'Look up establishment at this exact place independently of names_place_id. A separate listing request may be needed.',
+      ),
     taxon_id: z
       .number()
       .int()
@@ -148,7 +161,7 @@ export const inaturalistGetTaxon = tool('inaturalist_get_taxon', {
       .array(z.string().min(1))
       .optional()
       .describe(
-        'Sections to return: summary, taxonomy, children, conservation, photos, encyclopedia. Omit for the whole profile, or an outline of it when it overflows. A selection returns whatever it names, at whatever size, so sum the byte sizes from the outline before asking for several.',
+        'Sections to return: summary, taxonomy, children, conservation, photos, encyclopedia, names. Omit for the default profile, or its outline on overflow. Only an explicit selection returns names, including synonyms and unaccepted names. Selected sections return at any size.',
       ),
     children_limit: z
       .number()
@@ -175,6 +188,7 @@ export const inaturalistGetTaxon = tool('inaturalist_get_taxon', {
         '"full" when the profile itself is returned, "outline" when it overflowed and only the section list came back.',
       ),
     ...TaxonDocumentSchema.partial().shape,
+    ...taxonExtras,
     children_total: z
       .number()
       .int()
@@ -211,7 +225,7 @@ export const inaturalistGetTaxon = tool('inaturalist_get_taxon', {
     sections_applied: z
       .array(z.string())
       .describe(
-        'Sections this response carries. Empty when the whole profile came back, so an absent section means the taxon has none rather than that it was never asked for.',
+        'Requested sections. Empty for the default profile or its outline, both of which omit the opt-in names list.',
       ),
     truncated: z
       .boolean()
@@ -225,12 +239,21 @@ export const inaturalistGetTaxon = tool('inaturalist_get_taxon', {
     sections_applied: {
       render: (sections) =>
         sections.length === 0
-          ? '**Sections applied:** none — the whole profile'
+          ? '**Sections applied:** none — the default profile or outline'
           : `**Sections applied:** ${sections.join(', ')}`,
     },
   },
 
   errors: [
+    {
+      reason: 'unknown_place_id',
+      code: JsonRpcErrorCode.ValidationError,
+      when: 'iNaturalist does not recognize place_id or names_place_id.',
+      recovery:
+        'Look up the place with inaturalist_find_places and retry with the corrected place_id or names_place_id.',
+      retryable: false,
+      thrownBy: 'service',
+    },
     {
       reason: 'not_found',
       code: JsonRpcErrorCode.NotFound,
@@ -242,8 +265,7 @@ export const inaturalistGetTaxon = tool('inaturalist_get_taxon', {
       reason: 'unknown_section',
       code: JsonRpcErrorCode.ValidationError,
       when: 'sections named a key the projected document does not carry.',
-      recovery:
-        'Call inaturalist_get_taxon without sections to see the section outline, then name sections from that list.',
+      recovery: `Choose from ${TAXON_SECTIONS.join(', ')}. Only an explicit selection includes names.`,
     },
     {
       reason: 'children_paging_not_applicable',
@@ -292,14 +314,16 @@ export const inaturalistGetTaxon = tool('inaturalist_get_taxon', {
       ...(input.children_offset !== undefined ? { childrenOffset } : {}),
     });
 
-    // The selection and paging calls re-fetch rather than remembering: the
-    // upstream query is deterministic from taxon_id and the service caches it
-    // for six hours, so the outline, selections, and child pages share one
-    // request within that window.
-    const doc = await getINaturalistService().getTaxon(input.taxon_id, ctx);
-    if (!doc) {
+    const profile = await getINaturalistService().getTaxon(input.taxon_id, ctx, {
+      ...namePreferenceParams(input),
+      ...(requested.includes('names') ? { all_names: true } : {}),
+      ...(input.place_id === undefined ? {} : { place_id: input.place_id }),
+    });
+    if (!profile) {
       throw ctx.fail('not_found', `iNaturalist holds no taxon with id ${input.taxon_id}.`);
     }
+    const { establishment, ...doc } = profile;
+    const listing = establishment ? { establishment } : {};
 
     if (requested.length > 0) {
       const childrenPage = requested.includes('children')
@@ -327,6 +351,7 @@ export const inaturalistGetTaxon = tool('inaturalist_get_taxon', {
           alwaysKeep: [...TAXON_ALWAYS_KEEP],
         }),
         kind: 'full' as const,
+        ...listing,
         ...(childrenPage
           ? {
               children_total: childrenPage.childrenTotal,
@@ -350,7 +375,7 @@ export const inaturalistGetTaxon = tool('inaturalist_get_taxon', {
       ]
         .filter(Boolean)
         .join(' ');
-      return { ...outlined, notice };
+      return { ...outlined, ...listing, notice };
     }
 
     ctx.enrich({
@@ -362,6 +387,7 @@ export const inaturalistGetTaxon = tool('inaturalist_get_taxon', {
       : undefined;
     return {
       ...outlined,
+      ...listing,
       children_total: childrenPage.childrenTotal,
       next_children_offset: childrenPage.nextChildrenOffset,
       ...(pastEndNotice ? { notice: pastEndNotice } : {}),
@@ -372,7 +398,7 @@ export const inaturalistGetTaxon = tool('inaturalist_get_taxon', {
   // the sections it named, and the outline carries none of them.
   format: (result) => [
     { type: 'text' as const, text: `**kind:** ${result.kind}` },
-    ...(result.id === undefined
+    ...(result.id === undefined && result.establishment === undefined
       ? []
       : [{ type: 'text' as const, text: renderTaxonDocument(result).join('\n') }]),
     ...(!result.sections && result.notice

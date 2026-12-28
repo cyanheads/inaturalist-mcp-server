@@ -58,7 +58,7 @@ describe('literal taxon rendering', () => {
 });
 
 describe('section vocabulary', () => {
-  it('names the six sections, with summary as the virtual root-scalar group', () => {
+  it('names the six default sections and the opt-in names section', () => {
     expect(TAXON_SECTIONS).toEqual([
       'summary',
       'taxonomy',
@@ -66,6 +66,7 @@ describe('section vocabulary', () => {
       'conservation',
       'photos',
       'encyclopedia',
+      'names',
     ]);
   });
 

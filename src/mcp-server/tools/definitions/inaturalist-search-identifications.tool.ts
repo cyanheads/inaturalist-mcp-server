@@ -6,6 +6,10 @@ import { tool, z } from '@cyanheads/mcp-ts-core';
 import { JsonRpcErrorCode } from '@cyanheads/mcp-ts-core/errors';
 import { applyLimit, LIMIT_CAPS, limitSchema } from '@/mcp-server/tools/limit-policy.js';
 import {
+  namePreferenceInputShape,
+  namePreferenceParams,
+} from '@/mcp-server/tools/name-preferences.js';
+import {
   blankAsUnset,
   dateRangeInputShape,
   exceedsWindow,
@@ -29,9 +33,10 @@ const cap = LIMIT_CAPS.searchIdentifications;
 /** One row per proposal, including non-current proposals when current is false. */
 export const inaturalistSearchIdentifications = tool('inaturalist_search_identifications', {
   description:
-    'Search individual identifications in descending identification ID order. Filter the proposed taxon independently of the assigned observation taxon. Defaults to current proposals across all grades. Set current false for non-current proposals, which cover both withdrawals and proposals replaced after a taxon change; pair with taxon_active true to isolate withdrawals on active taxa, or filter taxon-change replacements with is_change. For the whole thread pass observation.id to inaturalist_get_observation. For observations carrying multiple current, non-hidden proposals use ident_taxon_id on inaturalist_search_observations.',
+    'Search individual identifications in descending identification ID order. Filter the proposed taxon independently of the assigned observation taxon. Defaults to current proposals across all grades. Set current false for withdrawals and proposals replaced after a taxon change. Use taxon_active true for withdrawals on active taxa or taxon_active false for proposals on retired taxa. is_change true selects the proposals a taxon change added. Check the thread to see what they replaced. For the whole thread pass observation.id to inaturalist_get_observation. For observations carrying multiple current, non-hidden proposals use ident_taxon_id on inaturalist_search_observations.',
   annotations: { readOnlyHint: true, openWorldHint: true },
   input: z.object({
+    ...namePreferenceInputShape,
     taxon_id: id.describe(
       'Proposed taxon or its descendants, regardless of the assigned observation taxon.',
     ),
@@ -152,7 +157,7 @@ export const inaturalistSearchIdentifications = tool('inaturalist_search_identif
         current: z
           .boolean()
           .describe(
-            'True for current proposals, false for non-current proposals (withdrawals and taxon-change replacements).',
+            'True for current proposals, false for non-current proposals (withdrawals and proposals replaced after a taxon change).',
           ),
         include_category_counts: z.boolean().describe('Whether category counts were requested.'),
         page: z.number().describe('Effective page, 1 for cursor calls.'),
@@ -217,7 +222,7 @@ export const inaturalistSearchIdentifications = tool('inaturalist_search_identif
     {
       reason: 'unknown_place_id',
       code: JsonRpcErrorCode.ValidationError,
-      when: 'The observation place was not recognized.',
+      when: 'The observation place_id or names_place_id was not recognized.',
       recovery: 'Look up the place with inaturalist_find_places and use its ID.',
       thrownBy: 'service',
     },
@@ -231,7 +236,15 @@ export const inaturalistSearchIdentifications = tool('inaturalist_search_identif
     },
   ],
   async handler(input, ctx) {
-    const { page = 1, per_page, cursor, include_category_counts, ...filters } = input;
+    const {
+      page = 1,
+      per_page,
+      cursor,
+      include_category_counts,
+      locale,
+      names_place_id,
+      ...filters
+    } = input;
     if (filters.user_id !== undefined && filters.user_login !== undefined)
       throw ctx.fail('conflicting_identifier', 'user_id and user_login both name the identifier.');
     for (const [first, last] of [
@@ -261,6 +274,7 @@ export const inaturalistSearchIdentifications = tool('inaturalist_search_identif
       filters,
       cursor ? { id_below: cursor, per_page: applied } : { page, per_page: applied },
       ctx,
+      namePreferenceParams({ locale, names_place_id }),
     );
     const [counts, proposed, assigned] = await Promise.all([
       include_category_counts ? service.identificationCategories(filters, ctx) : undefined,
