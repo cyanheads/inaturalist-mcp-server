@@ -2,6 +2,10 @@
 
 All notable changes to this project. Each entry links to its full per-version file in [changelog/](changelog/).
 
+## [0.6.1](changelog/0.6.x/0.6.1.md) — 2026-12-28
+
+Choose local common names independently of the search area, resolve scientific citations and place names, and compare observation counts by taxonomic group.
+
 ## [0.6.0](changelog/0.6.x/0.6.0.md) — 2026-12-25 · ⚠️ Breaking
 
 Add annotation phenology curves, taxon children paging, broader taxon fallback, identification context, and strict user-filter validation.
